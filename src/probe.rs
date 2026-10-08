@@ -34,6 +34,8 @@ fn host_of(url: &str) -> Option<String> {
 
 /// Honor proxy env vars (this VM egresses via an authenticated proxy).
 /// Respects no_proxy. Returns None for direct connection.
+/// Not compiled on wasm32 (no network probing there).
+#[cfg(not(target_arch = "wasm32"))]
 fn proxy_for(url: &str) -> Option<ureq::Proxy> {
     let var = if url.starts_with("https://") { "https_proxy" } else { "http_proxy" };
     let val = std::env::var(var)
@@ -205,6 +207,19 @@ fn outcome_from(out: std::process::Output, dur_ms: u64) -> ProbeOutcome {
     }
 }
 
+/// Probe execution is unavailable on wasm32: no processes, no sockets.
+/// The governor WASM core never probes — it only seals and verifies
+/// envelopes — so this is a hard error, not a silent skip.
+#[cfg(target_arch = "wasm32")]
+pub fn execute(_d: &ProbeDef) -> ProbeOutcome {
+    ProbeOutcome {
+        result: "error", exit_code: -1,
+        stdout_digest: sha(""), stderr_digest: sha("wasm32: probe execution unsupported"),
+        duration_ms: 0,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn execute(d: &ProbeDef) -> ProbeOutcome {
     match d {
         ProbeDef::Command { exec } => {

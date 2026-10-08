@@ -82,13 +82,32 @@ fn tail_hash(entries: &[Map<String, Value>]) -> String {
         .unwrap_or(GENESIS).to_string()
 }
 
+/// File locking: real on host, no-op on wasm32 (the WASM governor core
+/// never touches the local filesystem; the Worker persists to D1).
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_exclusive(f: &std::fs::File) -> std::io::Result<()> {
+    fs2::FileExt::lock_exclusive(f)
+}
+#[cfg(target_arch = "wasm32")]
+fn lock_exclusive(_f: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn unlock(f: &std::fs::File) -> std::io::Result<()> {
+    fs2::FileExt::unlock(f)
+}
+#[cfg(target_arch = "wasm32")]
+fn unlock(_f: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Append with exclusive lock, chain link, fsync. All-or-nothing.
 pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
-    use fs2::FileExt;
+
     let path = ledger_path();
     let mut f = OpenOptions::new().create(true).read(true).append(true).open(&path)
         .map_err(|e| LedgerError::Io(e.to_string()))?;
-    f.lock_exclusive().map_err(|e| LedgerError::Io(format!("lock: {}", e)))?;
+    lock_exclusive(&f).map_err(|e| LedgerError::Io(format!("lock: {}", e)))?;
     let result = (|| -> Result<(), LedgerError> {
         // re-read tail under lock (I: serialize writers)
         let text = fs::read_to_string(&path).map_err(|e| LedgerError::Io(e.to_string()))?;
@@ -132,7 +151,7 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
         }
         Ok(())
     })();
-    let _ = fs2::FileExt::unlock(&f);
+    let _ = unlock(&f);
     result
 }
 
@@ -176,7 +195,7 @@ fn parse_line(line: &str) -> Result<Map<String, Value>, String> {
 /// appended describing exactly what was removed (line, byte count,
 /// sha256 of the removed bytes).
 pub fn repair() -> Result<RepairReport, LedgerError> {
-    use fs2::FileExt;
+
     let path = ledger_path();
     let raw = fs::read(&path).map_err(|e| LedgerError::Io(e.to_string()))?;
     // Byte offset where each line starts.
@@ -257,7 +276,7 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
     // through the normal locked+fsync path.
     let f = OpenOptions::new().read(true).write(true).open(&path)
         .map_err(|e| LedgerError::Io(e.to_string()))?;
-    f.lock_exclusive().map_err(|e| LedgerError::Io(format!("lock: {}", e)))?;
+    lock_exclusive(&f).map_err(|e| LedgerError::Io(format!("lock: {}", e)))?;
     let r = (|| -> Result<(), LedgerError> {
         f.set_len(cut_at as u64).map_err(|e| LedgerError::Io(e.to_string()))?;
         #[cfg(unix)]
@@ -269,7 +288,7 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
         }
         Ok(())
     })();
-    let _ = fs2::FileExt::unlock(&f);
+    let _ = unlock(&f);
     r?;
     let mut m = Map::new();
     m.insert("kind".into(), Value::String("repair".into()));
