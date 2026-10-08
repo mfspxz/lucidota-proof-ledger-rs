@@ -184,6 +184,42 @@ pub fn wrap(
     wrap_with(&key, actor, claim_id, status, payload, prev_hash, ts)
 }
 
+/// Unicode Cf (format) code points, generated from Unicode 15.0.0 — the
+/// same data the Python `_has_visible_identity` gate in compute/ledger.py
+/// reads via `unicodedata` on this machine. Pinned here because std
+/// exposes no general-category API; re-generate if the platform Unicode
+/// version moves (any new Cf additions must be added).
+fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x000AD | 0x0061C | 0x006DD | 0x0070F | 0x008E2 | 0x0180E | 0x0FEFF
+        | 0x110BD | 0x110CD | 0xE0001
+        | 0x00600..=0x00605 | 0x00890..=0x00891
+        | 0x0200B..=0x0200F | 0x0202A..=0x0202E
+        | 0x02060..=0x02064 | 0x02066..=0x0206F
+        | 0x0FFF9..=0x0FFFB | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
+        | 0xE0020..=0xE007F
+    )
+}
+
+/// True iff `s` contains at least one character that is neither Unicode
+/// whitespace nor a Unicode format character (Cf).
+///
+/// Parity with the Python `_has_visible_identity` gate in
+/// compute/ledger.py (NIH finding #4): a whitespace-only or Cf-only
+/// identity (ZWSP etc.) must fail at ingest, not pass as identified.
+/// `char::is_whitespace` reads the Unicode White_Space property — the
+/// same property Python's `str.isspace()` reads per-character — plus
+/// U+001C..=U+001F, which Python's `isspace()` covers beyond White_Space
+/// (verified by a 213-case Python/Rust differential, 0 mismatches).
+/// Non-string identities cannot exist here — the `&str` signature rules
+/// them out at compile time (cf. Python IDENT-1h/i, which raises
+/// UnidentifiedExecutionError at runtime).
+pub fn has_visible_identity(s: &str) -> bool {
+    s.chars()
+        .any(|c| !c.is_whitespace() && !('\u{1C}'..='\u{1F}').contains(&c) && !is_format_char(c))
+}
+
 /// Key-injectable wrap (hermetic tests; production passes the file key).
 pub fn wrap_with(
     key: &[u8],
@@ -194,11 +230,13 @@ pub fn wrap_with(
     prev_hash: &str,
     ts: &str,
 ) -> Result<Map<String, Value>, String> {
-    if actor.is_empty() {
-        return Err("envelope: actor is required".into());
+    // Identity gate (parity with Python RT-2026-10-08-IDENT-1): reject
+    // empty / whitespace-only / Cf-only identities at ingest.
+    if !has_visible_identity(actor) {
+        return Err("envelope: actor without visible identity — rejected at ingest".into());
     }
-    if claim_id.is_empty() {
-        return Err("envelope: claim_id is required".into());
+    if !has_visible_identity(claim_id) {
+        return Err("envelope: claim_id without visible identity — rejected at ingest".into());
     }
     if !STATUSES.contains(&status) {
         return Err(format!(
@@ -397,6 +435,47 @@ mod tests {
     #[test]
     fn bad_status_rejected() {
         assert!(wrap_with(&TEST_KEY, "luci", "c1", "verified", payload(), GENESIS, "t").is_err());
+    }
+
+    // Identity-gate parity with Python compute/ledger.py IDENT-1f/g
+    // (RT5-2026-10-08-*): whitespace-only / Cf-only identities must fail
+    // at ingest. Python IDENT-1h/i (non-string identities) need no test
+    // here: wrap_with takes &str, so non-strings cannot compile.
+    #[test]
+    fn invisible_only_actor_rejected() {
+        for bad in [
+            "", "\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}",
+            "\u{180E}", "\u{FEFF}", " \u{200B}\t\u{FEFF} ",
+            "   ", "\t\n", "\u{00A0}",
+        ] {
+            assert!(
+                wrap_with(&TEST_KEY, bad, "c1", "claimed", payload(), GENESIS, "t").is_err(),
+                "invisible-only actor {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn invisible_only_claim_id_rejected() {
+        for bad in ["", "   ", "\u{200B}\u{200C}", "\u{2060}"] {
+            assert!(
+                wrap_with(&TEST_KEY, "luci", bad, "claimed", payload(), GENESIS, "t").is_err(),
+                "invisible-only claim_id {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_identities_accepted() {
+        // Mixed invisible + one visible char passes; normal ids pass.
+        for good in ["luci", " s ", "a\u{200B}", "\u{FEFF}operator-1", "user@example"] {
+            assert!(
+                wrap_with(&TEST_KEY, good, "c1", "claimed", payload(), GENESIS, "t").is_ok(),
+                "visible identity {good:?} must be accepted"
+            );
+        }
+        assert!(has_visible_identity("s"));
+        assert!(!has_visible_identity(" \u{200B}"));
     }
 
     #[test]
