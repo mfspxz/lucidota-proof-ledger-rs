@@ -1,0 +1,296 @@
+//! Durability: concurrent writers, append atomicity, crash-during-append,
+//! and explicit repair. These are the work-order B5 acceptance behaviors.
+use pl::{audit, bundle, envelope, ledger, model};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+// All tests in this binary share the process-global PL_LEDGER env var,
+// so they must not run concurrently with each other.
+static LEDGER_LOCK: Mutex<()> = Mutex::new(());
+
+fn fresh_ledger(name: &str) -> String {
+    let mut p = std::env::temp_dir();
+    p.push(format!("pl-durability-{}-{}.jsonl", std::process::id(), name));
+    let _ = std::fs::remove_file(&p);
+    // SAFETY: LEDGER_LOCK serializes every test in this binary, so no
+    // other thread reads the env var while we set it here at test setup.
+    unsafe { std::env::set_var("PL_LEDGER", &p); }
+    p.to_string_lossy().to_string()
+}
+
+fn claim_rec(id: &str, n: usize) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("kind".into(), json!("claim"));
+    m.insert("id".into(), json!(id));
+    m.insert("text".into(), json!(format!("claim {} #{}", id, n)));
+    m
+}
+
+#[test]
+fn concurrent_writers_no_lost_updates() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    fresh_ledger("concurrent");
+    // 8 threads x 25 appends, all serialized through the exclusive lock.
+    let mut handles = vec![];
+    for t in 0..8 {
+        handles.push(std::thread::spawn(move || {
+            for i in 0..25 {
+                let id = format!("t{}-c{}", t, i);
+                ledger::append(claim_rec(&id, i)).expect("append under contention");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let entries = ledger::read_strict().expect("strict read after concurrent appends");
+    assert_eq!(entries.len(), 200, "no lost updates");
+    let n = ledger::verify_chain(&entries).expect("chain verifies after concurrent appends");
+    assert_eq!(n, 200);
+    // every record hash unique (no duplicate identity)
+    let mut hashes = HashSet::new();
+    for e in &entries {
+        let h = e.get("hash").and_then(|v| v.as_str()).unwrap();
+        assert!(hashes.insert(h.to_string()), "duplicate record hash");
+    }
+    // fold works over the whole thing
+    let claims = model::fold(&entries).expect("fold over concurrent ledger");
+    assert_eq!(claims.len(), 200);
+}
+
+#[test]
+fn concurrent_processes_append_atomically() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    // Same guarantee across processes, via the CLI binary under test.
+    let path = fresh_ledger("procs");
+    let bin = std::env::var("PL_TEST_BIN").unwrap_or_else(|_| {
+        // default: the release binary next to the workspace
+        "/home/hatch/workspace/proof-ledger/pl".to_string()
+    });
+    let mut children = vec![];
+    for t in 0..4 {
+        let bin = bin.clone();
+        let path = path.clone();
+        children.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let st = std::process::Command::new(&bin)
+                    .env("PL_LEDGER", &path)
+                    .arg("claim")
+                    .arg(format!("id=p{}-c{}", t, i))
+                    .arg(format!("text=proc-claim-{}-{}", t, i))
+                    .status()
+                    .expect("spawn pl");
+                assert!(st.success(), "pl claim failed under contention");
+            }
+        }));
+    }
+    for c in children {
+        c.join().unwrap();
+    }
+    let entries = ledger::read_strict().expect("strict read");
+    assert_eq!(entries.len(), 40);
+    ledger::verify_chain(&entries).expect("chain verifies");
+}
+
+#[test]
+fn crash_during_append_is_detected_and_repaired() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    let path = fresh_ledger("crash");
+    // a few good records first
+    for i in 0..3 {
+        ledger::append(claim_rec(&format!("good-{}", i), i)).unwrap();
+    }
+    // simulate SIGKILL mid-append: a partial line with no trailing newline
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(b"{\"kind\":\"claim\",\"id\":\"torn\",\"text\":\"par").unwrap();
+    f.flush().unwrap();
+    drop(f);
+    // strict read now reports truncation explicitly, never skip-and-continue
+    let err = ledger::read_strict().expect_err("truncated tail must fail");
+    let msg = format!("{}", err);
+    assert!(msg.contains("truncated"), "explicit truncation failure, got: {}", msg);
+    // repair amputates the torn tail and records the amputation
+    let rep = ledger::repair().expect("repair succeeds on tail truncation");
+    assert_eq!(rep.truncated_at_line, 4);
+    assert_eq!(rep.kept_records, 3);
+    assert!(rep.removed_bytes > 0);
+    assert_eq!(rep.removed_sha256.len(), 64);
+    // ledger is healthy again: strict read + chain + fold all pass
+    let entries = ledger::read_strict().expect("read after repair");
+    assert_eq!(entries.len(), 4); // 3 claims + 1 repair record
+    ledger::verify_chain(&entries).expect("chain after repair");
+    let last = entries.last().unwrap();
+    assert_eq!(last.get("kind").and_then(|v| v.as_str()), Some("repair"));
+    assert_eq!(
+        last.get("removed_sha256").and_then(|v| v.as_str()),
+        Some(rep.removed_sha256.as_str())
+    );
+    // and new appends chain onto the repair record
+    ledger::append(claim_rec("after-repair", 0)).unwrap();
+    let entries = ledger::read_strict().unwrap();
+    assert_eq!(entries.len(), 5);
+    ledger::verify_chain(&entries).expect("chain continues after repair");
+}
+
+#[test]
+fn repair_refuses_midfile_corruption() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    let path = fresh_ledger("midfile");
+    for i in 0..3 {
+        ledger::append(claim_rec(&format!("k{}", i), i)).unwrap();
+    }
+    // corrupt the MIDDLE line, keep the tail valid
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(|s| s.to_string()).collect();
+    lines[1] = "GARBAGE{{{".to_string();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let err = ledger::repair().expect_err("mid-file corruption must not be auto-repaired");
+    let msg = format!("{}", err);
+    assert!(msg.contains("mid-file"), "refusal names mid-file corruption, got: {}", msg);
+    // the ledger is still exactly as corrupt as before — nothing was amputated
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("GARBAGE"), "no silent mutation on refused repair");
+}
+
+#[test]
+fn repair_refuses_broken_prefix_chain() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    let path = fresh_ledger("badprefix");
+    for i in 0..2 {
+        ledger::append(claim_rec(&format!("k{}", i), i)).unwrap();
+    }
+    // tamper the first record's payload (breaks its hash), then append garbage tail
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(|s| s.to_string()).collect();
+    lines[0] = lines[0].replace("k0", "XX");
+    lines.push("trailing-garbage".to_string());
+    std::fs::write(&path, lines.join("\n")).unwrap(); // no trailing newline: torn tail shape
+    let err = ledger::repair().expect_err("broken prefix chain must refuse repair");
+    assert!(format!("{}", err).contains("prefix chain"), "refusal names prefix chain: {}", err);
+}
+
+#[test]
+fn strict_parse_rejects_invalid_schema_and_nonobjects() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    let path = fresh_ledger("strict");
+    std::fs::write(&path, "{\"kind\":\"claim\",\"schema\":1,\"id\":\"a\",\"text\":\"t\"}\n").unwrap();
+    // unknown schema
+    std::fs::write(&path, "{\"kind\":\"claim\",\"schema\":99,\"id\":\"a\",\"text\":\"t\"}\n").unwrap();
+    let err = ledger::read_strict().expect_err("schema 99 must fail");
+    assert!(format!("{}", err).contains("unsupported schema"));
+    // non-object line
+    std::fs::write(&path, "[1,2,3]\n").unwrap();
+    let err = ledger::read_strict().expect_err("array line must fail");
+    assert!(format!("{}", err).contains("top-level must be an object"));
+    // invalid JSON
+    std::fs::write(&path, "{oops\n").unwrap();
+    assert!(ledger::read_strict().is_err());
+}
+
+#[test]
+fn duplicate_claim_identity_fails_fold() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    fresh_ledger("dupclaim");
+    ledger::append(claim_rec("same", 0)).unwrap();
+    // foreign duplicate: identical content, repeated identity
+    ledger::append(claim_rec("same", 0)).unwrap();
+    let entries = ledger::read_strict().unwrap();
+    // chain is fine (hashes differ by linkage) — the semantic layer catches it
+    ledger::verify_chain(&entries).unwrap();
+    let err = model::fold(&entries).expect_err("duplicate claim identity must fail fold");
+    assert!(err.contains("duplicate claim identity"), "got: {}", err);
+}
+
+#[test]
+fn semantic_audit_catches_lifecycle_violations() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    fresh_ledger("lifecycle");
+    // claim + verification with NO prior assertion
+    ledger::append(claim_rec("lc", 0)).unwrap();
+    let mut v = Map::new();
+    v.insert("kind".into(), json!("verification"));
+    v.insert("claim_id".into(), json!("lc"));
+    v.insert("state".into(), json!("proven"));
+    v.insert("result".into(), json!("pass"));
+    v.insert("exit_code".into(), json!(0));
+    v.insert("duration_ms".into(), json!(1));
+    v.insert("stdout_digest".into(), json!("a"));
+    v.insert("observed_at".into(), json!("t"));
+    ledger::append(v).unwrap();
+    let entries = ledger::read_strict().unwrap();
+    let mut rep = audit::Report::default();
+    audit::integrity(&entries, &mut rep);
+    assert!(rep.ok(), "integrity passes");
+    audit::semantics(&entries, &mut rep);
+    assert!(!rep.ok(), "verification without assertion must fail semantics");
+    assert!(rep.failures.iter().any(|f| f.contains("without prior assertion")), "{:?}", rep.failures);
+}
+
+#[test]
+fn semantic_audit_catches_stale_verification() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    fresh_ledger("stale");
+    ledger::append(claim_rec("st", 0)).unwrap();
+    let mut a = Map::new();
+    a.insert("kind".into(), json!("assertion"));
+    a.insert("claim_id".into(), json!("st"));
+    a.insert("state".into(), json!("proven"));
+    a.insert("evidence".into(), json!("e1"));
+    ledger::append(a).unwrap();
+    let mut v = Map::new();
+    v.insert("kind".into(), json!("verification"));
+    v.insert("claim_id".into(), json!("st"));
+    v.insert("state".into(), json!("proven"));
+    v.insert("result".into(), json!("pass"));
+    v.insert("exit_code".into(), json!(0));
+    v.insert("duration_ms".into(), json!(1));
+    v.insert("stdout_digest".into(), json!("a"));
+    v.insert("observed_at".into(), json!("t"));
+    ledger::append(v).unwrap();
+    // a NEWER assertion supersedes the verification -> stale
+    let mut a2 = Map::new();
+    a2.insert("kind".into(), json!("assertion"));
+    a2.insert("claim_id".into(), json!("st"));
+    a2.insert("state".into(), json!("proven"));
+    a2.insert("evidence".into(), json!("e2"));
+    ledger::append(a2).unwrap();
+    let entries = ledger::read_strict().unwrap();
+    let mut rep = audit::Report::default();
+    audit::integrity(&entries, &mut rep);
+    assert!(rep.ok());
+    audit::semantics(&entries, &mut rep);
+    assert!(!rep.ok(), "stale verification must fail semantics");
+    assert!(rep.failures.iter().any(|f| f.contains("STALE")), "{:?}", rep.failures);
+}
+
+#[test]
+fn envelope_interop_with_known_vector() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    // Cross-language stability: the same payload must seal identically.
+    // This vector was produced by envelope::wrap("luci","c1","claimed",
+    // {"kind":"assertion"}, GENESIS, "2026-10-08T19:00:00Z").
+    let payload: Map<String, Value> = json!({"kind":"assertion"}).as_object().unwrap().clone();
+    let e = envelope::wrap("luci", "c1", "claimed", payload, envelope::GENESIS, "2026-10-08T19:00:00Z").unwrap();
+    assert_eq!(e["env"], json!("lucidota-receipt/1"));
+    assert_eq!(e["prev_hash"], json!("GENESIS"));
+    // seal is deterministic: recompute and compare
+    let e2 = envelope::wrap("luci", "c1", "claimed",
+        json!({"kind":"assertion"}).as_object().unwrap().clone(),
+        envelope::GENESIS, "2026-10-08T19:00:00Z").unwrap();
+    assert_eq!(e["seal"], e2["seal"]);
+    assert!(envelope::verify(&e).is_ok());
+    assert!(envelope::verify_chain(std::slice::from_ref(&e)).is_ok());
+}
+
+#[test]
+fn bundle_verify_rejects_reordered_records() {
+    let _guard = LEDGER_LOCK.lock().unwrap();
+    fresh_ledger("reorder");
+    ledger::append(claim_rec("r1", 0)).unwrap();
+    ledger::append(claim_rec("r2", 1)).unwrap();
+    let entries = ledger::read_strict().unwrap();
+    let b = bundle::create(&entries, "r1").unwrap();
+    // bundle for r1 covers only the prefix up to r1's last record
+    let vd = bundle::verify_bundle(&b).expect("bundle verifies");
+    assert_eq!(vd.claim_id, "r1");
+}

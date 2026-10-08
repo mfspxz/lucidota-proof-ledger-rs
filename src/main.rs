@@ -1,0 +1,702 @@
+//! pl — Proof Ledger Protocol, PL-1.
+//! Evidence protocol, not a status tracker. Exit codes:
+//! 0 success/verified, 1 verification failed, 2 usage, 3 integrity failure,
+//! 4 schema/evidence failure, 5 probe execution error.
+use pl::{audit, bundle, envelope, ledger, model, probe, time};
+
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+
+fn kv(args: &[String]) -> BTreeMap<String, String> {
+    args.iter()
+        .filter_map(|a| a.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect()
+}
+
+fn load() -> Result<Vec<Map<String, Value>>, ExitCode> {
+    ledger::read_strict().map_err(|e| {
+        eprintln!("{}", e);
+        ExitCode::from(3)
+    })
+}
+
+/// Fresh run id per probe execution: 16 bytes from /dev/urandom, hex.
+/// Stamped on every verification record by `pl verify`. The audit's
+/// replay detector uses it to tell a genuine re-verification (two runs,
+/// two ids) from a copied record (one run, duplicated).
+fn run_id() -> String {
+    let b = std::fs::read("/dev/urandom").unwrap_or_else(|_| vec![0u8; 16]);
+    let mut b = b;
+    b.truncate(16);
+    while b.len() < 16 {
+        b.push(0);
+    }
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// Run the read-side audit gates (integrity + semantics + freshness).
+/// Used by `status` and the audit modes: a ledger that fails audit must
+/// not fold claims to VERIFIED.
+fn read_gates(entries: &[Map<String, Value>], rep: &mut audit::Report) {
+    audit::integrity(entries, rep);
+    if rep.ok() {
+        audit::semantics(entries, rep);
+    }
+    if rep.ok() {
+        audit::freshness(entries, rep);
+    }
+}
+
+fn cmd_claim(kv: &BTreeMap<String, String>) -> ExitCode {
+    let id = kv.get("id").cloned().unwrap_or_default();
+    if id.is_empty() {
+        eprintln!("claim requires id=");
+        return ExitCode::from(2);
+    }
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    // duplicate claim id with different text is illegal (I7)
+    for e in &entries {
+        if e.get("kind").and_then(|v| v.as_str()) == Some("claim")
+            && e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+        {
+            let same = e.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                == kv.get("text").cloned().unwrap_or_default().as_str();
+            if !same {
+                eprintln!("claim {} exists with different text: open a new claim", id);
+                return ExitCode::from(4);
+            }
+            println!("claim {} already recorded", id);
+            return ExitCode::from(0);
+        }
+    }
+    let mut m = Map::new();
+    m.insert("kind".into(), json!("claim"));
+    m.insert("id".into(), json!(id));
+    m.insert("subject".into(), json!(kv.get("subject").cloned().unwrap_or_default()));
+    m.insert("text".into(), json!(kv.get("text").cloned().unwrap_or_default()));
+    if let Some(t) = kv.get("tags") {
+        m.insert("tags".into(), json!(t));
+    }
+    match ledger::append(m) {
+        Ok(()) => {
+            println!("claimed {}", kv.get("id").cloned().unwrap_or_default());
+            ExitCode::from(0)
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_assert(kv: &BTreeMap<String, String>) -> ExitCode {
+    let id = kv.get("id").cloned().unwrap_or_default();
+    let state = kv.get("state").cloned().unwrap_or_default();
+    let evidence = kv.get("evidence").cloned().unwrap_or_default();
+    if id.is_empty() || state.is_empty() || evidence.is_empty() {
+        eprintln!("assert requires id= state= evidence=");
+        return ExitCode::from(2);
+    }
+    if !model::DIMS.contains(&state.as_str()) {
+        eprintln!("state must be one of {:?}", model::DIMS);
+        return ExitCode::from(2);
+    }
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    // I4: no orphan assertions — checked now, not just at audit
+    let known = entries.iter().any(|e| {
+        e.get("kind").and_then(|v| v.as_str()) == Some("claim")
+            && e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+    });
+    if !known {
+        eprintln!("orphan assertion: claim {} does not exist", id);
+        return ExitCode::from(4);
+    }
+    let mut m = Map::new();
+    m.insert("kind".into(), json!("assertion"));
+    m.insert("claim_id".into(), json!(id.clone()));
+    m.insert("state".into(), json!(state.clone()));
+    m.insert("evidence".into(), json!(evidence));
+    if kv.contains_key("probe_kind") {
+        match probe::from_kv(kv) {
+            Ok(d) => {
+                m.insert("probe".into(), probe::to_value(&d));
+            }
+            Err(e) => {
+                eprintln!("bad probe: {}", e);
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Some(t) = kv.get("target") {
+        m.insert("target".into(), json!(t));
+    }
+    match ledger::append(m) {
+        Ok(()) => {
+            println!("{}: {} ASSERTED", id, state);
+            ExitCode::from(0)
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            ExitCode::from(3)
+        }
+    }
+}
+
+/// verify: §22 flow. Load strict -> chain -> claim -> probe contract ->
+/// execute -> append verification event -> report. Never probes a corrupt ledger.
+fn cmd_verify(kv: &BTreeMap<String, String>) -> ExitCode {
+    let id = kv.get("id").cloned().unwrap_or_default();
+    let state = kv.get("state").cloned().unwrap_or("proven".to_string());
+    if id.is_empty() {
+        eprintln!("verify requires id=");
+        return ExitCode::from(2);
+    }
+    if !model::DIMS.contains(&state.as_str()) {
+        eprintln!("state must be one of {:?}", model::DIMS);
+        return ExitCode::from(2);
+    }
+    // 1-3: load strict + chain (load does both: read_strict parses, then verify)
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    if let Err(e) = ledger::verify_chain(&entries) {
+        eprintln!("refusing to probe: {}", e);
+        return ExitCode::from(3);
+    }
+    // 4: locate claim
+    let known = entries.iter().any(|e| {
+        e.get("kind").and_then(|v| v.as_str()) == Some("claim")
+            && e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+    });
+    if !known {
+        eprintln!("unknown claim {}", id);
+        return ExitCode::from(4);
+    }
+    // 5: locate probe contract — latest assertion for (claim, state)
+    let mut contract: Option<Value> = None;
+    let mut target: Option<String> = None;
+    for e in &entries {
+        if e.get("kind").and_then(|v| v.as_str()) == Some("assertion")
+            && e.get("claim_id").and_then(|v| v.as_str()) == Some(id.as_str())
+            && e.get("state").and_then(|v| v.as_str()) == Some(state.as_str())
+        {
+            if let Some(p) = e.get("probe") {
+                contract = Some(p.clone());
+            }
+            if let Some(t) = e.get("target").and_then(|v| v.as_str()) {
+                target = Some(t.to_string());
+            }
+        }
+    }
+    // CLI-supplied probe overrides the contract (explicit, still typed)
+    let def = if kv.contains_key("probe_kind") {
+        match probe::from_kv(kv) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("bad probe: {}", e);
+                return ExitCode::from(2);
+            }
+        }
+    } else if let Some(c) = contract {
+        match probe::parse(&c) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("stored probe contract invalid: {}", e);
+                return ExitCode::from(4);
+            }
+        }
+    } else {
+        eprintln!("no probe contract for {}:{} — assert with probe_kind= first", id, state);
+        return ExitCode::from(4);
+    };
+    // 6: execute; 7: capture
+    let observed_at = time::now_iso();
+    let outcome = probe::execute(&def);
+    if outcome.result == "error" {
+        // probe execution error is distinct from verification failure
+        let mut m = Map::new();
+        m.insert("kind".into(), json!("verification"));
+        m.insert("claim_id".into(), json!(id.clone()));
+        m.insert("state".into(), json!(state.clone()));
+        m.insert("result".into(), json!("error"));
+        m.insert("exit_code".into(), json!(outcome.exit_code));
+        m.insert("stdout_digest".into(), json!(outcome.stdout_digest));
+        m.insert("stderr_digest".into(), json!(outcome.stderr_digest));
+        m.insert("duration_ms".into(), json!(outcome.duration_ms));
+        m.insert("probe".into(), probe::to_value(&def));
+        m.insert("observed_at".into(), json!(observed_at));
+        m.insert("run_id".into(), json!(run_id()));
+        let _ = ledger::append(m);
+        eprintln!("{}:{} probe ERROR (exit 5)", id, state);
+        return ExitCode::from(5);
+    }
+    // 8: append immutable verification event; 9: fsync inside append
+    let mut m = Map::new();
+    m.insert("kind".into(), json!("verification"));
+    m.insert("claim_id".into(), json!(id.clone()));
+    m.insert("state".into(), json!(state.clone()));
+    m.insert("result".into(), json!(outcome.result));
+    m.insert("exit_code".into(), json!(outcome.exit_code));
+    m.insert("stdout_digest".into(), json!(outcome.stdout_digest));
+    m.insert("stderr_digest".into(), json!(outcome.stderr_digest));
+    m.insert("duration_ms".into(), json!(outcome.duration_ms));
+    m.insert("probe".into(), probe::to_value(&def));
+    if let Some(t) = target {
+        m.insert("target".into(), json!(t));
+    }
+    m.insert("observed_at".into(), json!(observed_at));
+    m.insert("run_id".into(), json!(run_id()));
+    if let Err(e) = ledger::append(m) {
+        eprintln!("{}", e);
+        return ExitCode::from(3);
+    }
+    // 10: report
+    match outcome.result {
+        "pass" => {
+            println!("{}:{} VERIFIED ({}ms)", id, state, outcome.duration_ms);
+            ExitCode::from(0)
+        }
+        _ => {
+            println!("{}:{} FAILED ({}, exit {})", id, state, outcome.result, outcome.exit_code);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_status(kv: &BTreeMap<String, String>, json_out: bool) -> ExitCode {
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    if let Err(e) = ledger::verify_chain(&entries) {
+        eprintln!("{}", e);
+        return ExitCode::from(3);
+    }
+    // Evidence boundary: a ledger that fails audit must NOT fold claims
+    // to VERIFIED. (Closes the `pl status` half of RT-2026-10-08-STALE-EXEC:
+    // the replayed verification fails the freshness/replay gate here.)
+    let mut rep = audit::Report::default();
+    read_gates(&entries, &mut rep);
+    if !rep.ok() {
+        for f in &rep.failures {
+            eprintln!("FAIL {}", f);
+        }
+        eprintln!("status refused: ledger fails audit — no claims folded");
+        return ExitCode::from(4);
+    }
+    let claims = match model::fold(&entries) {
+        Ok(c) => c,
+        Err(m) => {
+            eprintln!("semantics: {}", m);
+            return ExitCode::from(4);
+        }
+    };
+    let filter = kv.get("id").cloned();
+    if json_out {
+        let mut arr = vec![];
+        for (id, c) in &claims {
+            if let Some(f) = &filter {
+                if f != id {
+                    continue;
+                }
+            }
+            arr.push(json!({
+                "claim_id": id,
+                "implemented": c.dims["implemented"].lower(),
+                "deployed": c.dims["deployed"].lower(),
+                "proven": c.dims["proven"].lower(),
+                "overall": c.overall().to_lowercase().replace(' ', "_"),
+            }));
+        }
+        println!("{}", serde_json::to_string(&arr).unwrap());
+        return ExitCode::from(0);
+    }
+    for (id, c) in &claims {
+        if let Some(f) = &filter {
+            if f != id {
+                continue;
+            }
+        }
+        println!("CLAIM {}", id);
+        println!("  {}", c.text.chars().take(80).collect::<String>());
+        for d in model::DIMS {
+            println!("  {:12} {}", d, c.dims[d].as_str());
+        }
+        println!("  overall    {}", c.overall());
+        println!();
+    }
+    ExitCode::from(0)
+}
+
+fn cmd_history(kv: &BTreeMap<String, String>) -> ExitCode {
+    let id = kv.get("id").cloned().unwrap_or_default();
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    for (i, e) in entries.iter().enumerate() {
+        let mine = e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+            || e.get("claim_id").and_then(|v| v.as_str()) == Some(id.as_str());
+        if mine {
+            let kind = e.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+            let at = e.get("recorded_at").and_then(|v| v.as_str()).unwrap_or("?");
+            let detail = match kind {
+                "claim" => e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                "assertion" => format!(
+                    "{} ASSERTED: {}",
+                    e.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
+                    e.get("evidence").and_then(|v| v.as_str()).unwrap_or("")[..80.min(e.get("evidence").and_then(|v| v.as_str()).unwrap_or("").len())].to_string()
+                ),
+                "verification" => format!(
+                    "{} {} ({}ms)",
+                    e.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
+                    e.get("result").and_then(|v| v.as_str()).unwrap_or("?").to_uppercase(),
+                    e.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0)
+                ),
+                _ => kind.to_string(),
+            };
+            println!("[{}] {} {}", at, kind, detail.chars().take(100).collect::<String>());
+            let _ = i;
+        }
+    }
+    ExitCode::from(0)
+}
+
+fn cmd_audit(args: &[String]) -> ExitCode {
+    let mode = args.iter().find(|a| a.starts_with("--")).map(|s| s.as_str()).unwrap_or("--full");
+    let entries = match ledger::read_strict() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("{}", e);
+            return ExitCode::from(3);
+        }
+    };
+    let mut rep = audit::Report::default();
+    match mode {
+        "--integrity" => audit::integrity(&entries, &mut rep),
+        "--semantics" => {
+            read_gates(&entries, &mut rep);
+        }
+        "--evidence" => {
+            read_gates(&entries, &mut rep);
+            if rep.ok() {
+                audit::evidence(&entries, &mut rep);
+            }
+        }
+        "--reprobe" => {
+            // Deep binding check: re-execute every verification probe and
+            // require the recorded stdout_digest to match a real run.
+            // Explicit opt-in — only deterministic probes belong here.
+            read_gates(&entries, &mut rep);
+            if rep.ok() {
+                audit::evidence(&entries, &mut rep);
+            }
+            if rep.ok() {
+                audit::reprobe(&entries, &mut rep);
+            }
+        }
+        "--full" => {
+            read_gates(&entries, &mut rep);
+            if rep.ok() {
+                audit::evidence(&entries, &mut rep);
+            }
+        }
+        _ => {
+            eprintln!("audit mode must be --integrity|--semantics|--evidence|--reprobe|--full");
+            return ExitCode::from(2);
+        }
+    }
+    for w in &rep.warnings {
+        println!("WARN {}", w);
+    }
+    if rep.ok() {
+        println!("audit {} OK: {} records checked", mode, rep.checked);
+        ExitCode::from(0)
+    } else {
+        for f in &rep.failures {
+            eprintln!("FAIL {}", f);
+        }
+        // integrity failures -> 3, semantic/evidence -> 4
+        if rep.failures.iter().any(|f| f.contains("integrity") || f.contains("AUDIT FAIL ledger") || f.contains("chain")) {
+            ExitCode::from(3)
+        } else {
+            ExitCode::from(4)
+        }
+    }
+}
+
+fn cmd_export() -> ExitCode {
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    println!("{}", serde_json::to_string(&entries).unwrap());
+    ExitCode::from(0)
+}
+
+fn cmd_inspect(kv: &BTreeMap<String, String>) -> ExitCode {
+    let id = kv.get("id").cloned().unwrap_or_default();
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    let mut found = false;
+    for e in &entries {
+        let mine = e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+            || e.get("claim_id").and_then(|v| v.as_str()) == Some(id.as_str());
+        if mine {
+            found = true;
+            println!("{}", serde_json::to_string_pretty(&Value::Object(e.clone())).unwrap());
+        }
+    }
+    if found {
+        ExitCode::from(0)
+    } else {
+        eprintln!("unknown claim {}", id);
+        ExitCode::from(4)
+    }
+}
+
+fn cmd_checkpoint() -> ExitCode {
+    let entries = match load() {
+        Ok(e) => e,
+        Err(c) => return c,
+    };
+    if let Err(e) = ledger::verify_chain(&entries) {
+        eprintln!("{}", e);
+        return ExitCode::from(3);
+    }
+    let root = entries.last().and_then(|e| e.get("hash")).and_then(|v| v.as_str()).unwrap_or("GENESIS");
+    let mut m = Map::new();
+    m.insert("kind".into(), json!("checkpoint"));
+    m.insert("root".into(), json!(root));
+    m.insert("algorithm".into(), json!("sha256"));
+    m.insert("signed".into(), json!(false));
+    m.insert("note".into(), json!("unsigned checkpoint; signed checkpoints pending phase 8"));
+    match ledger::append(m) {
+        Ok(()) => {
+            println!("checkpoint root={} (unsigned)", &root[..16.min(root.len())]);
+            ExitCode::from(0)
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_envelope(kv: &BTreeMap<String, String>) -> ExitCode {
+    let op = kv.get("op").cloned().unwrap_or_default();
+    match op.as_str() {
+        "wrap" => {
+            let actor = kv.get("actor").cloned().unwrap_or_default();
+            let claim_id = kv.get("claim_id").cloned().unwrap_or_default();
+            let status = kv.get("status").cloned().unwrap_or_default();
+            let payload_s = kv.get("payload").cloned().unwrap_or_default();
+            let prev = kv.get("prev").cloned().unwrap_or_else(|| envelope::GENESIS.to_string());
+            if actor.is_empty() || claim_id.is_empty() || status.is_empty() || payload_s.is_empty() {
+                eprintln!("envelope op=wrap requires actor= claim_id= status=claimed|established|authorized payload='<json>' [prev=]");
+                return ExitCode::from(2);
+            }
+            let payload: Map<String, Value> = match serde_json::from_str(&payload_s) {
+                Ok(Value::Object(m)) => m,
+                Ok(_) => {
+                    eprintln!("payload must be a JSON object");
+                    return ExitCode::from(2);
+                }
+                Err(e) => {
+                    eprintln!("bad payload JSON: {}", e);
+                    return ExitCode::from(2);
+                }
+            };
+            match envelope::wrap(&actor, &claim_id, &status, payload, &prev, &time::now_iso()) {
+                Ok(env) => {
+                    println!("{}", serde_json::to_string(&Value::Object(env)).unwrap());
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    ExitCode::from(4)
+                }
+            }
+        }
+        "verify" => {
+            let file = kv.get("file").cloned().unwrap_or_default();
+            if file.is_empty() {
+                eprintln!("envelope op=verify requires file=");
+                return ExitCode::from(2);
+            }
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("read {}: {}", file, e);
+                    return ExitCode::from(3);
+                }
+            };
+            let mut envs = Vec::new();
+            for (i, line) in text.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(t) {
+                    Ok(Value::Object(m)) => envs.push(m),
+                    _ => {
+                        eprintln!("line {}: not a JSON object", i + 1);
+                        return ExitCode::from(3);
+                    }
+                }
+            }
+            match envelope::verify_chain(&envs) {
+                Ok(()) => {
+                    println!("envelope chain OK ({} envelopes)", envs.len());
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("envelope op=wrap|verify");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_repair() -> ExitCode {
+    match ledger::repair() {
+        Ok(r) => {
+            println!(
+                "repair OK: truncated line {}, removed {} bytes (sha256 {}), kept {} records, head {}",
+                r.truncated_at_line,
+                r.removed_bytes,
+                &r.removed_sha256[..16.min(r.removed_sha256.len())],
+                r.kept_records,
+                &r.head_hash[..16.min(r.head_hash.len())]
+            );
+            println!("reason: {}", r.reason);
+            println!("note: a 'repair' record was appended — the amputation is itself in the chain");
+            ExitCode::from(0)
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {
+    let op = kv.get("op").cloned().unwrap_or_default();
+    match op.as_str() {
+        "create" => {
+            let id = kv.get("id").cloned().unwrap_or_default();
+            let out = kv.get("out").cloned().unwrap_or_default();
+            if id.is_empty() || out.is_empty() {
+                eprintln!("bundle op=create requires id= out=");
+                return ExitCode::from(2);
+            }
+            let entries = match load() {
+                Ok(e) => e,
+                Err(c) => return c,
+            };
+            match bundle::create(&entries, &id) {
+                Ok(b) => match std::fs::write(&out, serde_json::to_string_pretty(&b).unwrap()) {
+                    Ok(()) => {
+                        println!("bundle {} -> {} ({} records, hash {})",
+                            id, out,
+                            b["record_count"], b["bundle_hash"].as_str().unwrap_or("?"));
+                        ExitCode::from(0)
+                    }
+                    Err(e) => {
+                        eprintln!("write {}: {}", out, e);
+                        ExitCode::from(3)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("{}", e);
+                    ExitCode::from(4)
+                }
+            }
+        }
+        "verify" => {
+            let file = kv.get("file").cloned().unwrap_or_default();
+            if file.is_empty() {
+                eprintln!("bundle op=verify requires file=");
+                return ExitCode::from(2);
+            }
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("read {}: {}", file, e);
+                    return ExitCode::from(3);
+                }
+            };
+            let v: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("bundle: invalid JSON: {}", e);
+                    return ExitCode::from(3);
+                }
+            };
+            match bundle::verify_bundle(&v) {
+                Ok(vd) => {
+                    println!("bundle OK: claim {} ({} records) status {}",
+                        vd.claim_id, vd.record_count, vd.overall);
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("bundle op=create|verify");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("usage: pl claim|assert|verify|status|history|audit|export|inspect|checkpoint|envelope|repair|bundle [--json] k=v...");
+        return ExitCode::from(2);
+    }
+    let json_out = args.iter().any(|a| a == "--json");
+    let rest: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    // keep audit flags
+    let cmd = rest.get(0).map(|s| s.as_str()).unwrap_or("");
+    let kv = kv(&rest[1..]);
+    match cmd {
+        "claim" => cmd_claim(&kv),
+        "assert" => cmd_assert(&kv),
+        "verify" => cmd_verify(&kv),
+        "status" => cmd_status(&kv, json_out),
+        "history" => cmd_history(&kv),
+        "audit" => {
+            let flags: Vec<String> = args[1..].iter().filter(|a| a.starts_with("--") && *a != "--json").cloned().collect();
+            cmd_audit(&flags)
+        }
+        "export" => cmd_export(),
+        "inspect" => cmd_inspect(&kv),
+        "checkpoint" => cmd_checkpoint(),
+        "envelope" => cmd_envelope(&kv),
+        "repair" => cmd_repair(),
+        "bundle" => cmd_bundle(&kv),
+        _ => {
+            eprintln!("unknown command. try: claim assert verify status history audit export inspect checkpoint envelope repair bundle");
+            ExitCode::from(2)
+        }
+    }
+}
