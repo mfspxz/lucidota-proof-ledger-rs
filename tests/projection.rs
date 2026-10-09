@@ -381,7 +381,7 @@ fn t009_4_check_exit_code_matrix() {
         .unwrap();
     }
     // lp (unchanged) is still current; lp2 (one record ahead) is stale
-    let (code, rep) = run_check(&lp, &op);
+    let (code, _) = run_check(&lp, &op);
     assert_eq!(code, 0, "unchanged ledger still current");
     let (code, rep) = run_check(&lp2, &op);
     assert_eq!(code, 3, "stale projection");
