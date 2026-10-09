@@ -50,6 +50,11 @@ fn canonical_value(v: &Value) -> Result<Value, String> {
         Value::Number(n) => {
             if n.is_f64() {
                 Err("canonical: floats are not permitted in PL records".into())
+            } else if n.as_i64().is_none() {
+                // u64 beyond i64::MAX: outside the i64 interop contract
+                // (PL-REQ-019, XIMPL-2). The Python port rejects these at
+                // canonicalization time; the reference must agree.
+                Err("canonical: integer outside i64 interop range".into())
             } else {
                 Ok(v.clone())
             }
@@ -62,7 +67,10 @@ fn canonical_value(v: &Value) -> Result<Value, String> {
 pub fn hash_record(v: &Value) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let c = canonical(v)?;
-    Ok(Sha256::digest(c.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect())
+    Ok(Sha256::digest(c.as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
 }
 
 #[cfg(test)]
@@ -77,6 +85,19 @@ mod tests {
     #[test]
     fn floats_rejected() {
         assert!(canonical(&json!({"x":1.5})).is_err());
+    }
+    #[test]
+    fn i64_boundaries_accepted() {
+        assert!(canonical(&json!({"x":9223372036854775807i64})).is_ok());
+        assert!(canonical(&json!({"x":-9223372036854775808i64})).is_ok());
+    }
+    #[test]
+    fn u64_beyond_i64_rejected() {
+        // 2^63: parses as u64, but outside the i64 interop contract (XIMPL-2).
+        let v: Value = serde_json::from_str(r#"{"x":9223372036854775808}"#).unwrap();
+        assert!(canonical(&v).is_err());
+        let v: Value = serde_json::from_str(r#"{"x":18446744073709551615}"#).unwrap();
+        assert!(canonical(&v).is_err());
     }
     #[test]
     fn hash_stable() {
