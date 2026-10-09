@@ -194,11 +194,10 @@ fn t009_2_real_ledger_differential() {
 
     // Campaign-ledger stress: different record schema (no `kind`, no
     // `hash` on the tail record), so both implementations must agree on the
-    // fold. Driven through the Python *library* entry point, not the CLI:
-    // projection.py's CLI print does `doc['_meta']['ledger_hash'][:12]`
-    // which TypeErrors when the tail record has no "hash" — a real Python
-    // bug (left unfixed: the reference stays the spec until the port is
-    // proven). The Rust port hardens this case (prints an empty tip).
+    // fold. Driven through the Python *library* entry point, not the CLI
+    // (historical note: projection.py's CLI print used to do
+    // `doc['_meta']['ledger_hash'][:12]`, which TypeErrored on hashless
+    // tails — fixed wave-38 to print an empty tip like the Rust port).
     // Skipped honestly when the campaign ledger is absent.
     let campaign = Path::new(env!("HOME")).join("ledger/ledger-0001.jsonl");
     if campaign.exists() {
