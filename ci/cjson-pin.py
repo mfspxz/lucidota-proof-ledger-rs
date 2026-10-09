@@ -53,14 +53,8 @@ PARITY_VECTORS = [
 # If the case stops diverging, the pin FAILS with "stale known-divergence"
 # so the entry gets removed — the list can never go silently stale.
 # Format: (case_name_substring, note)
-KNOWN_DIVERGENCES = [
-    (
-        "u64 beyond i64",
-        "XIMPL-2/PL-REQ-019: pl+Python reject u64-beyond-i64 fail-closed; "
-        "canon::cjson still accepts. Owner: pl-ximpl-1 lane / driver — align "
-        "canon or amend the contract, then remove this entry.",
-    ),
-]
+# (empty as of 2026-10-09: XIMPL-2 closed by wave-34 canon::cjson alignment)
+KNOWN_DIVERGENCES: list = []
 
 
 def main() -> int:
