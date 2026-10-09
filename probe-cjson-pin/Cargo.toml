@@ -1,0 +1,22 @@
+[package]
+name = "cjson-pin"
+version = "0.1.0"
+edition = "2024"
+
+# ADR-CANON-JSON-CONSOLIDATION option C: pin the canonical-JSON differential
+# in CI. Small probe crate; fails loudly on ANY byte-level divergence
+# between canon::cjson and pl::canon. Cross-repo path deps are deliberate
+# here — if a path breaks, the pin fails (loud) instead of drifting (silent).
+
+[[bin]]
+name = "cjson-diff"
+path = "src/bin/cjson_diff.rs"
+
+[[bin]]
+name = "cjson-emit"
+path = "src/bin/cjson_emit.rs"
+
+[dependencies]
+canon = { path = "../../../canon" }
+pl = { path = ".." }
+serde_json = "1"
