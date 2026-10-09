@@ -91,6 +91,21 @@ fn kv_map(args: &[String]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Parse a boolean k=v CLI flag, fail-closed: 1/true/yes -> true,
+/// 0/false/no -> false, absent -> false (the library default), anything
+/// else is a usage error. Never guess at a flag value.
+fn kv_flag(kv: &BTreeMap<String, String>, key: &str) -> Result<bool, ExitCode> {
+    match kv.get(key).map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => Ok(false),
+        Some("1") | Some("true") | Some("yes") => Ok(true),
+        Some("0") | Some("false") | Some("no") => Ok(false),
+        Some(_) => {
+            eprintln!("{} must be one of 0|1|true|false|yes|no", key);
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
 fn load() -> Result<Vec<Map<String, Value>>, ExitCode> {
     ledger::read_strict().map_err(|e| {
         eprintln!("{}", e);
@@ -763,7 +778,20 @@ fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
             // projection is extended by tail-replay; a missing one is built
             // from scratch. `projection::build` remains the explicit
             // full-replay primitive for callers that want it.
-            let opts = projection::BuildOptions::default();
+            //
+            // Wave-40 pl-010-cli-flags: the library keeps its work-order
+            // defaults (loud fallback, incremental); the CLI exposes the
+            // override as k=v flags, matching this subcommand's grammar.
+            let opts = match (
+                kv_flag(kv, "no_full_fallback"),
+                kv_flag(kv, "force_full"),
+            ) {
+                (Ok(no_full_fallback), Ok(force_full)) => projection::BuildOptions {
+                    no_full_fallback,
+                    force_full,
+                },
+                (Err(c), _) | (_, Err(c)) => return c,
+            };
             match projection::build_incremental(
                 std::path::Path::new(&ledger),
                 std::path::Path::new(&out),
@@ -831,7 +859,7 @@ fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
             }
         }
         _ => {
-            eprintln!("project op=build|check [ledger=PATH] [out=PATH] [dump_patches=PATH]");
+            eprintln!("project op=build|check [ledger=PATH] [out=PATH] [dump_patches=PATH] [no_full_fallback=0|1] [force_full=0|1]");
             ExitCode::from(2)
         }
     }
