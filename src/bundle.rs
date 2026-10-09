@@ -133,6 +133,19 @@ pub fn verify_bundle(v: &Value) -> Result<BundleVerdict, String> {
         }
         entries.push(o.clone());
     }
+    // 0. manifest's stated record_count must match the actual record count
+    // (seq 114, BUNDLE-TAMPER-2026-10-09-RECORDCOUNT: a lied count was inert
+    // metadata and verify exited 0 — now fail-closed).
+    let stated_count = get("record_count")?
+        .as_i64()
+        .ok_or("bundle: record_count must be an integer")?;
+    if stated_count != entries.len() as i64 {
+        return Err(format!(
+            "bundle: manifest record_count {} disagrees with actual record count {} — manifest tampered",
+            stated_count,
+            entries.len()
+        ));
+    }
     // 1. bundle hash recomputed over records (manifest metadata excluded).
     let recomputed = bundle_hash(records_v)?;
     let stated = get("bundle_hash")?
@@ -219,6 +232,41 @@ mod tests {
         assert_eq!(v.claim_id, "c1");
         assert_eq!(v.overall, "not_shipped");
         assert_eq!(v.record_count, 3);
+    }
+
+    #[test]
+    fn bundle_lied_record_count_rejected() {
+        // seq 114 (BUNDLE-TAMPER-2026-10-09-RECORDCOUNT): a tampered manifest
+        // record_count must be fail-closed rejected, not silently ignored.
+        let entries = chained(vec![
+            rec("claim", "c1", json!({"text": "t", "subject": "s"})),
+            rec(
+                "assertion",
+                "x",
+                json!({"claim_id": "c1", "state": "implemented", "evidence": "e"}),
+            ),
+            rec(
+                "verification",
+                "y",
+                json!({"claim_id": "c1", "state": "implemented", "result": "pass", "exit_code": 0, "duration_ms": 1, "stdout_digest": "a", "observed_at": "t"}),
+            ),
+        ]);
+        let mut b = create(&entries, "c1").unwrap();
+        // Tamper: real count is 3, manifest claims 999.
+        b.as_object_mut()
+            .unwrap()
+            .insert("record_count".into(), json!(999));
+        std::fs::write(
+            "/tmp/seq114-tampered.json",
+            serde_json::to_string_pretty(&b).unwrap(),
+        )
+        .unwrap();
+        let err = verify_bundle(&b).expect_err("tampered record_count must be rejected");
+        assert!(
+            err.contains("record_count"),
+            "error must name the tampered field, got: {}",
+            err
+        );
     }
 
     #[test]
