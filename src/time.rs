@@ -4,33 +4,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since Unix epoch.
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 /// Milliseconds since Unix epoch.
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
-/// Format epoch seconds as UTC ISO-8601. Howard Hinnant's civil-from-days.
+/// Format epoch seconds as UTC ISO-8601 via jiff. Output is byte-identical
+/// to the previous hand-rolled civil-from-days implementation
+/// (`%Y-%m-%dT%H:%M:%SZ`, verified against the unit tests below); the
+/// strict parser underneath still rejects anything else, so the
+/// round-trip contract is unchanged.
 pub fn iso8601(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let sod = (secs % 86400) as i64;
-    // civil from days
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        y, m, d, sod / 3600, (sod % 3600) / 60, sod % 60
-    )
+    jiff::Timestamp::from_second(secs as i64)
+        .map(|t| t.to_string())
+        // Unreachable for realistic inputs (jiff covers ±292B years);
+        // the old arithmetic never failed either, so degrade to epoch
+        // rather than panic.
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
 pub fn now_iso() -> String {
@@ -44,8 +43,12 @@ pub fn now_iso() -> String {
 pub fn parse_iso8601(s: &str) -> Result<u64, String> {
     let b = s.as_bytes();
     if b.len() != 20
-        || b[4] != b'-' || b[7] != b'-' || b[10] != b'T'
-        || b[13] != b':' || b[16] != b':' || b[19] != b'Z'
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
     {
         return Err(format!("bad timestamp shape {:?}", s));
     }
@@ -56,9 +59,7 @@ pub fn parse_iso8601(s: &str) -> Result<u64, String> {
     };
     let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
     let (h, mi, se) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d)
-        || h > 23 || mi > 59 || se > 60
-    {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return Err(format!("timestamp out of range {:?}", s));
     }
     // days from civil (inverse of iso8601)

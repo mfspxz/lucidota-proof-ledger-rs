@@ -10,7 +10,7 @@
 //! `pl bundle op=verify file=...` re-verifies it from scratch:
 //! version, bundle_hash, chain, fold, and claim status are all recomputed.
 use crate::{ledger, model, time};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 pub const BUNDLE_VERSION: &str = "lucidota-proof-bundle/1";
 
@@ -36,14 +36,19 @@ fn bundle_hash(records: &[Value]) -> Result<String, String> {
         }
     }
     let joined = format!("[{}]", parts.join(","));
-    Ok(Sha256::digest(joined.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect())
+    Ok(Sha256::digest(joined.as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
 }
 
 /// Create a bundle for `claim_id` from strict-parsed, chain-verified entries.
 pub fn create(entries: &[Map<String, Value>], claim_id: &str) -> Result<Value, String> {
     ledger::verify_chain(entries).map_err(|e| e.to_string())?;
     let claims = model::fold(entries).map_err(|e| format!("semantics: {}", e))?;
-    let claim = claims.get(claim_id).ok_or_else(|| format!("unknown claim {}", claim_id))?;
+    let claim = claims
+        .get(claim_id)
+        .ok_or_else(|| format!("unknown claim {}", claim_id))?;
     // Chain prefix: every record up to and including the last record that
     // mentions this claim. A verifier needs the whole prefix to check the chain.
     let mut last = None;
@@ -55,7 +60,10 @@ pub fn create(entries: &[Map<String, Value>], claim_id: &str) -> Result<Value, S
         }
     }
     let last = last.ok_or_else(|| format!("claim {} has no records", claim_id))?;
-    let records: Vec<Value> = entries[..=last].iter().map(|m| Value::Object(m.clone())).collect();
+    let records: Vec<Value> = entries[..=last]
+        .iter()
+        .map(|m| Value::Object(m.clone()))
+        .collect();
     let head_hash = entries[last]
         .get("hash")
         .and_then(|v| v.as_str())
@@ -95,24 +103,41 @@ pub struct BundleVerdict {
 /// manifest's own claims (claim_status) are cross-checked, not trusted.
 pub fn verify_bundle(v: &Value) -> Result<BundleVerdict, String> {
     let m = v.as_object().ok_or("bundle: top-level must be an object")?;
-    let get = |k: &str| m.get(k).ok_or_else(|| format!("bundle: missing field {:?}", k));
+    let get = |k: &str| {
+        m.get(k)
+            .ok_or_else(|| format!("bundle: missing field {:?}", k))
+    };
     if get("bundle")?.as_str() != Some(BUNDLE_VERSION) {
         return Err(format!("bundle: unsupported version {:?}", get("bundle")?));
     }
-    let claim_id = get("claim_id")?.as_str().ok_or("bundle: claim_id must be a string")?.to_string();
-    let records_v = get("records")?.as_array().ok_or("bundle: records must be an array")?;
+    let claim_id = get("claim_id")?
+        .as_str()
+        .ok_or("bundle: claim_id must be a string")?
+        .to_string();
+    let records_v = get("records")?
+        .as_array()
+        .ok_or("bundle: records must be an array")?;
     let mut entries: Vec<Map<String, Value>> = Vec::with_capacity(records_v.len());
     for (i, r) in records_v.iter().enumerate() {
-        let o = r.as_object().ok_or_else(|| format!("bundle: record {} not an object", i))?;
+        let o = r
+            .as_object()
+            .ok_or_else(|| format!("bundle: record {} not an object", i))?;
         match o.get("schema").and_then(|v| v.as_i64()) {
             Some(1) => {}
-            other => return Err(format!("bundle: record {} unsupported schema {:?}", i, other)),
+            other => {
+                return Err(format!(
+                    "bundle: record {} unsupported schema {:?}",
+                    i, other
+                ));
+            }
         }
         entries.push(o.clone());
     }
     // 1. bundle hash recomputed over records (manifest metadata excluded).
     let recomputed = bundle_hash(records_v)?;
-    let stated = get("bundle_hash")?.as_str().ok_or("bundle: bundle_hash must be a string")?;
+    let stated = get("bundle_hash")?
+        .as_str()
+        .ok_or("bundle: bundle_hash must be a string")?;
     if recomputed != stated {
         return Err("bundle: bundle_hash mismatch — records tampered or reordered".into());
     }
@@ -120,7 +145,9 @@ pub fn verify_bundle(v: &Value) -> Result<BundleVerdict, String> {
     ledger::verify_chain(&entries).map_err(|e| format!("bundle: {}", e))?;
     // 3. fold + status recomputed.
     let claims = model::fold(&entries).map_err(|e| format!("bundle: semantics: {}", e))?;
-    let claim = claims.get(&claim_id).ok_or_else(|| format!("bundle: claim {} missing from records", claim_id))?;
+    let claim = claims
+        .get(&claim_id)
+        .ok_or_else(|| format!("bundle: claim {} missing from records", claim_id))?;
     let overall = claim.overall().to_lowercase().replace(' ', "_");
     // 4. manifest's stated status must match the recomputation.
     let stated_status = get("claim_status")?;
@@ -131,9 +158,16 @@ pub fn verify_bundle(v: &Value) -> Result<BundleVerdict, String> {
         "overall": overall,
     });
     if stated_status != &recomputed_status {
-        return Err("bundle: manifest claim_status disagrees with recomputed fold — manifest tampered".into());
+        return Err(
+            "bundle: manifest claim_status disagrees with recomputed fold — manifest tampered"
+                .into(),
+        );
     }
-    Ok(BundleVerdict { claim_id, record_count: entries.len(), overall })
+    Ok(BundleVerdict {
+        claim_id,
+        record_count: entries.len(),
+        overall,
+    })
 }
 
 #[cfg(test)]
@@ -169,8 +203,16 @@ mod tests {
     fn bundle_roundtrip() {
         let entries = chained(vec![
             rec("claim", "c1", json!({"text": "t", "subject": "s"})),
-            rec("assertion", "x", json!({"claim_id": "c1", "state": "implemented", "evidence": "e"})),
-            rec("verification", "y", json!({"claim_id": "c1", "state": "implemented", "result": "pass", "exit_code": 0, "duration_ms": 1, "stdout_digest": "a", "observed_at": "t"})),
+            rec(
+                "assertion",
+                "x",
+                json!({"claim_id": "c1", "state": "implemented", "evidence": "e"}),
+            ),
+            rec(
+                "verification",
+                "y",
+                json!({"claim_id": "c1", "state": "implemented", "result": "pass", "exit_code": 0, "duration_ms": 1, "stdout_digest": "a", "observed_at": "t"}),
+            ),
         ]);
         let b = create(&entries, "c1").unwrap();
         let v = verify_bundle(&b).unwrap();
@@ -181,7 +223,11 @@ mod tests {
 
     #[test]
     fn bundle_hash_stable_over_record_order_of_keys() {
-        let entries = chained(vec![rec("claim", "c1", json!({"text": "t", "subject": "s"}))]);
+        let entries = chained(vec![rec(
+            "claim",
+            "c1",
+            json!({"text": "t", "subject": "s"}),
+        )]);
         let b1 = create(&entries, "c1").unwrap();
         let b2 = create(&entries, "c1").unwrap();
         assert_eq!(b1["bundle_hash"], b2["bundle_hash"]);
@@ -189,7 +235,11 @@ mod tests {
 
     #[test]
     fn bundle_tamper_detected() {
-        let entries = chained(vec![rec("claim", "c1", json!({"text": "t", "subject": "s"}))]);
+        let entries = chained(vec![rec(
+            "claim",
+            "c1",
+            json!({"text": "t", "subject": "s"}),
+        )]);
         let mut b = create(&entries, "c1").unwrap();
         b["records"][0]["text"] = json!("tampered");
         assert!(verify_bundle(&b).is_err());
@@ -197,7 +247,11 @@ mod tests {
 
     #[test]
     fn bundle_status_lie_detected() {
-        let entries = chained(vec![rec("claim", "c1", json!({"text": "t", "subject": "s"}))]);
+        let entries = chained(vec![rec(
+            "claim",
+            "c1",
+            json!({"text": "t", "subject": "s"}),
+        )]);
         let mut b = create(&entries, "c1").unwrap();
         b["claim_status"]["overall"] = json!("shipped");
         assert!(verify_bundle(&b).is_err());
@@ -205,7 +259,11 @@ mod tests {
 
     #[test]
     fn bundle_unknown_claim() {
-        let entries = chained(vec![rec("claim", "c1", json!({"text": "t", "subject": "s"}))]);
+        let entries = chained(vec![rec(
+            "claim",
+            "c1",
+            json!({"text": "t", "subject": "s"}),
+        )]);
         assert!(create(&entries, "nope").is_err());
     }
 }

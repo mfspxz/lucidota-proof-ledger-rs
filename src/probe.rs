@@ -6,17 +6,37 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum ProbeDef {
-    Command { exec: Vec<String> },
-    Http { method: String, url: String, expect_status: u16, body_contains: Option<String> },
-    Shell { script: String },
+    Command {
+        exec: Vec<String>,
+    },
+    Http {
+        method: String,
+        url: String,
+        expect_status: u16,
+        body_contains: Option<String>,
+    },
+    Shell {
+        script: String,
+    },
     /// Filesystem probe: path must exist; optional sha256 + minimum size.
-    File { path: String, expect_hash: Option<String>, min_size: Option<u64> },
+    File {
+        path: String,
+        expect_hash: Option<String>,
+        min_size: Option<u64>,
+    },
     /// Unix-domain socket probe: connect, optionally send bytes, optionally
     /// require a substring in the reply.
-    UnixSocket { path: String, send: Option<String>, expect_contains: Option<String> },
+    UnixSocket {
+        path: String,
+        send: Option<String>,
+        expect_contains: Option<String>,
+    },
     /// Contract probe: load a JSON document and assert dotted-path fields
     /// equal expected values. Config/deployment evidence without shell.
-    Contract { path: String, expect: Vec<(String, Value)> },
+    Contract {
+        path: String,
+        expect: Vec<(String, Value)>,
+    },
 }
 
 #[derive(Debug)]
@@ -29,7 +49,13 @@ pub struct ProbeOutcome {
 }
 
 fn host_of(url: &str) -> Option<String> {
-    url.split("://").nth(1)?.split('/').next()?.split(':').next().map(|s| s.to_string())
+    url.split("://")
+        .nth(1)?
+        .split('/')
+        .next()?
+        .split(':')
+        .next()
+        .map(|s| s.to_string())
 }
 
 /// Honor proxy env vars (this VM egresses via an authenticated proxy).
@@ -37,7 +63,11 @@ fn host_of(url: &str) -> Option<String> {
 /// Not compiled on wasm32 (no network probing there).
 #[cfg(not(target_arch = "wasm32"))]
 fn proxy_for(url: &str) -> Option<ureq::Proxy> {
-    let var = if url.starts_with("https://") { "https_proxy" } else { "http_proxy" };
+    let var = if url.starts_with("https://") {
+        "https_proxy"
+    } else {
+        "http_proxy"
+    };
     let val = std::env::var(var)
         .or_else(|_| std::env::var(var.to_uppercase()))
         .ok()
@@ -57,18 +87,31 @@ fn proxy_for(url: &str) -> Option<ureq::Proxy> {
 
 fn sha(s: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect()
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
 }
 
 pub fn parse(v: &Value) -> Result<ProbeDef, String> {
     let m = v.as_object().ok_or("probe must be an object")?;
-    let kind = m.get("kind").and_then(|v| v.as_str()).ok_or("probe missing kind")?;
+    let kind = m
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .ok_or("probe missing kind")?;
     match kind {
         "command" => {
-            let exec = m.get("exec").and_then(|v| v.as_array()).ok_or("command probe needs exec array")?;
+            let exec = m
+                .get("exec")
+                .and_then(|v| v.as_array())
+                .ok_or("command probe needs exec array")?;
             let mut argv = vec![];
             for a in exec {
-                argv.push(a.as_str().ok_or("exec entries must be strings")?.to_string());
+                argv.push(
+                    a.as_str()
+                        .ok_or("exec entries must be strings")?
+                        .to_string(),
+                );
             }
             if argv.is_empty() {
                 return Err("command probe needs non-empty exec".into());
@@ -76,36 +119,98 @@ pub fn parse(v: &Value) -> Result<ProbeDef, String> {
             Ok(ProbeDef::Command { exec: argv })
         }
         "http" => {
-            let url = m.get("url").and_then(|v| v.as_str()).ok_or("http probe needs url")?.to_string();
-            let method = m.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
-            let expect_status = m.get("expect").and_then(|v| v.as_object())
-                .and_then(|e| e.get("status")).and_then(|v| v.as_u64()).unwrap_or(200) as u16;
-            let body_contains = m.get("expect").and_then(|v| v.as_object())
-                .and_then(|e| e.get("body_contains")).and_then(|v| v.as_str()).map(|s| s.to_string());
-            Ok(ProbeDef::Http { method, url, expect_status, body_contains })
+            let url = m
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or("http probe needs url")?
+                .to_string();
+            let method = m
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .to_string();
+            let expect_status = m
+                .get("expect")
+                .and_then(|v| v.as_object())
+                .and_then(|e| e.get("status"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200) as u16;
+            let body_contains = m
+                .get("expect")
+                .and_then(|v| v.as_object())
+                .and_then(|e| e.get("body_contains"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            Ok(ProbeDef::Http {
+                method,
+                url,
+                expect_status,
+                body_contains,
+            })
         }
         "shell" => {
-            let script = m.get("script").and_then(|v| v.as_str()).ok_or("shell probe needs script")?.to_string();
+            let script = m
+                .get("script")
+                .and_then(|v| v.as_str())
+                .ok_or("shell probe needs script")?
+                .to_string();
             Ok(ProbeDef::Shell { script })
         }
         "file" => {
-            let path = m.get("path").and_then(|v| v.as_str()).ok_or("file probe needs path")?.to_string();
-            let expect_hash = m.get("expect").and_then(|v| v.as_object())
-                .and_then(|e| e.get("sha256")).and_then(|v| v.as_str()).map(|s| s.to_string());
-            let min_size = m.get("expect").and_then(|v| v.as_object())
-                .and_then(|e| e.get("min_size")).and_then(|v| v.as_u64());
-            Ok(ProbeDef::File { path, expect_hash, min_size })
+            let path = m
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("file probe needs path")?
+                .to_string();
+            let expect_hash = m
+                .get("expect")
+                .and_then(|v| v.as_object())
+                .and_then(|e| e.get("sha256"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let min_size = m
+                .get("expect")
+                .and_then(|v| v.as_object())
+                .and_then(|e| e.get("min_size"))
+                .and_then(|v| v.as_u64());
+            Ok(ProbeDef::File {
+                path,
+                expect_hash,
+                min_size,
+            })
         }
         "unixsocket" => {
-            let path = m.get("path").and_then(|v| v.as_str()).ok_or("unixsocket probe needs path")?.to_string();
-            let send = m.get("send").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let expect_contains = m.get("expect").and_then(|v| v.as_object())
-                .and_then(|e| e.get("contains")).and_then(|v| v.as_str()).map(|s| s.to_string());
-            Ok(ProbeDef::UnixSocket { path, send, expect_contains })
+            let path = m
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("unixsocket probe needs path")?
+                .to_string();
+            let send = m
+                .get("send")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let expect_contains = m
+                .get("expect")
+                .and_then(|v| v.as_object())
+                .and_then(|e| e.get("contains"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            Ok(ProbeDef::UnixSocket {
+                path,
+                send,
+                expect_contains,
+            })
         }
         "contract" => {
-            let path = m.get("path").and_then(|v| v.as_str()).ok_or("contract probe needs path")?.to_string();
-            let expect_obj = m.get("expect").and_then(|v| v.as_object()).ok_or("contract probe needs expect object")?;
+            let path = m
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("contract probe needs path")?
+                .to_string();
+            let expect_obj = m
+                .get("expect")
+                .and_then(|v| v.as_object())
+                .ok_or("contract probe needs expect object")?;
             let mut expect = vec![];
             for (k, v) in expect_obj {
                 expect.push((k.clone(), v.clone()));
@@ -123,7 +228,12 @@ pub fn parse(v: &Value) -> Result<ProbeDef, String> {
 pub fn to_value(d: &ProbeDef) -> Value {
     match d {
         ProbeDef::Command { exec } => serde_json::json!({"kind":"command","exec":exec}),
-        ProbeDef::Http { method, url, expect_status, body_contains } => {
+        ProbeDef::Http {
+            method,
+            url,
+            expect_status,
+            body_contains,
+        } => {
             let mut e = serde_json::Map::new();
             e.insert("status".into(), (*expect_status).into());
             if let Some(b) = body_contains {
@@ -132,7 +242,11 @@ pub fn to_value(d: &ProbeDef) -> Value {
             serde_json::json!({"kind":"http","method":method,"url":url,"expect":e})
         }
         ProbeDef::Shell { script } => serde_json::json!({"kind":"shell","script":script}),
-        ProbeDef::File { path, expect_hash, min_size } => {
+        ProbeDef::File {
+            path,
+            expect_hash,
+            min_size,
+        } => {
             let mut e = serde_json::Map::new();
             if let Some(h) = expect_hash {
                 e.insert("sha256".into(), h.clone().into());
@@ -142,7 +256,11 @@ pub fn to_value(d: &ProbeDef) -> Value {
             }
             serde_json::json!({"kind":"file","path":path,"expect":e})
         }
-        ProbeDef::UnixSocket { path, send, expect_contains } => {
+        ProbeDef::UnixSocket {
+            path,
+            send,
+            expect_contains,
+        } => {
             let mut o = serde_json::Map::new();
             o.insert("kind".into(), "unixsocket".into());
             o.insert("path".into(), path.clone().into());
@@ -169,11 +287,12 @@ pub fn to_value(d: &ProbeDef) -> Value {
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Run a command with a kill-on-timeout discipline. No wait_timeout (unstable).
-fn run_timeout(mut cmd: std::process::Command, timeout: Duration)
-    -> Result<std::process::Output, &'static str>
-{
-    use std::sync::{mpsc, Arc, Mutex};
+fn run_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, &'static str> {
     use std::process::Stdio;
+    use std::sync::{Arc, Mutex, mpsc};
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = cmd.spawn().map_err(|_| "spawn")?;
     let shared = Arc::new(Mutex::new(Some(child)));
@@ -213,8 +332,10 @@ fn outcome_from(out: std::process::Output, dur_ms: u64) -> ProbeOutcome {
 #[cfg(target_arch = "wasm32")]
 pub fn execute(_d: &ProbeDef) -> ProbeOutcome {
     ProbeOutcome {
-        result: "error", exit_code: -1,
-        stdout_digest: sha(""), stderr_digest: sha("wasm32: probe execution unsupported"),
+        result: "error",
+        exit_code: -1,
+        stdout_digest: sha(""),
+        stderr_digest: sha("wasm32: probe execution unsupported"),
         duration_ms: 0,
     }
 }
@@ -230,18 +351,27 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
             match run_timeout(cmd, TIMEOUT) {
                 Ok(out) => outcome_from(out, dur()),
                 Err("timeout") => ProbeOutcome {
-                    result: "timeout", exit_code: -1,
-                    stdout_digest: sha(""), stderr_digest: sha("timeout"),
+                    result: "timeout",
+                    exit_code: -1,
+                    stdout_digest: sha(""),
+                    stderr_digest: sha("timeout"),
                     duration_ms: dur(),
                 },
                 Err(_) => ProbeOutcome {
-                    result: "error", exit_code: -1,
-                    stdout_digest: sha(""), stderr_digest: sha("spawn/wait"),
+                    result: "error",
+                    exit_code: -1,
+                    stdout_digest: sha(""),
+                    stderr_digest: sha("spawn/wait"),
                     duration_ms: dur(),
                 },
             }
         }
-        ProbeDef::Http { method, url, expect_status, body_contains } => {
+        ProbeDef::Http {
+            method,
+            url,
+            expect_status,
+            body_contains,
+        } => {
             let t0 = Instant::now();
             // native-tls must be explicitly wired via AgentBuilder (ureq 2.x:
             // the feature alone never becomes the default backend).
@@ -249,10 +379,12 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                 Ok(c) => c,
                 Err(e) => {
                     return ProbeOutcome {
-                        result: "error", exit_code: -1,
-                        stdout_digest: sha(""), stderr_digest: sha(&e.to_string()),
+                        result: "error",
+                        exit_code: -1,
+                        stdout_digest: sha(""),
+                        stderr_digest: sha(&e.to_string()),
                         duration_ms: t0.elapsed().as_millis() as u64,
-                    }
+                    };
                 }
             };
             let mut builder = ureq::builder()
@@ -273,7 +405,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                     let status = r.status();
                     let body = r.into_string().unwrap_or_default();
                     let ok_status = status == *expect_status;
-                    let ok_body = body_contains.as_ref().map(|b| body.contains(b)).unwrap_or(true);
+                    let ok_body = body_contains
+                        .as_ref()
+                        .map(|b| body.contains(b))
+                        .unwrap_or(true);
                     ProbeOutcome {
                         result: if ok_status && ok_body { "pass" } else { "fail" },
                         exit_code: if ok_status && ok_body { 0 } else { 1 },
@@ -285,7 +420,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                 Err(ureq::Error::Status(code, r)) => {
                     let body = r.into_string().unwrap_or_default();
                     let ok = code == *expect_status
-                        && body_contains.as_ref().map(|b| body.contains(b)).unwrap_or(true);
+                        && body_contains
+                            .as_ref()
+                            .map(|b| body.contains(b))
+                            .unwrap_or(true);
                     ProbeOutcome {
                         result: if ok { "pass" } else { "fail" },
                         exit_code: if ok { 0 } else { 1 },
@@ -295,8 +433,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                     }
                 }
                 Err(e) => ProbeOutcome {
-                    result: "error", exit_code: -1,
-                    stdout_digest: sha(""), stderr_digest: sha(&e.to_string()),
+                    result: "error",
+                    exit_code: -1,
+                    stdout_digest: sha(""),
+                    stderr_digest: sha(&e.to_string()),
                     duration_ms: dur,
                 },
             }
@@ -311,24 +451,34 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
             match run_timeout(cmd, TIMEOUT) {
                 Ok(out) => outcome_from(out, dur()),
                 Err("timeout") => ProbeOutcome {
-                    result: "timeout", exit_code: -1,
-                    stdout_digest: sha(""), stderr_digest: sha("timeout"),
+                    result: "timeout",
+                    exit_code: -1,
+                    stdout_digest: sha(""),
+                    stderr_digest: sha("timeout"),
                     duration_ms: dur(),
                 },
                 Err(_) => ProbeOutcome {
-                    result: "error", exit_code: -1,
-                    stdout_digest: sha(""), stderr_digest: sha("spawn/wait"),
+                    result: "error",
+                    exit_code: -1,
+                    stdout_digest: sha(""),
+                    stderr_digest: sha("spawn/wait"),
                     duration_ms: dur(),
                 },
             }
         }
-        ProbeDef::File { path, expect_hash, min_size } => {
+        ProbeDef::File {
+            path,
+            expect_hash,
+            min_size,
+        } => {
             let t0 = Instant::now();
             let dur = || t0.elapsed().as_millis() as u64;
             match std::fs::metadata(path) {
                 Err(e) => ProbeOutcome {
-                    result: "fail", exit_code: 1,
-                    stdout_digest: sha(""), stderr_digest: sha(&format!("stat {}: {}", path, e)),
+                    result: "fail",
+                    exit_code: 1,
+                    stdout_digest: sha(""),
+                    stderr_digest: sha(&format!("stat {}: {}", path, e)),
                     duration_ms: dur(),
                 },
                 Ok(md) => {
@@ -336,7 +486,8 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                     if let Some(min) = min_size {
                         if size < *min {
                             return ProbeOutcome {
-                                result: "fail", exit_code: 1,
+                                result: "fail",
+                                exit_code: 1,
                                 stdout_digest: sha(&size.to_string()),
                                 stderr_digest: sha(&format!("size {} < min {}", size, min)),
                                 duration_ms: dur(),
@@ -346,13 +497,18 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                     if let Some(want) = expect_hash {
                         match std::fs::read(path) {
                             Err(e) => ProbeOutcome {
-                                result: "error", exit_code: -1,
-                                stdout_digest: sha(""), stderr_digest: sha(&e.to_string()),
+                                result: "error",
+                                exit_code: -1,
+                                stdout_digest: sha(""),
+                                stderr_digest: sha(&e.to_string()),
                                 duration_ms: dur(),
                             },
                             Ok(bytes) => {
                                 use sha2::{Digest, Sha256};
-                                let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect();
+                                let got: String = Sha256::digest(&bytes)
+                                    .iter()
+                                    .map(|b| format!("{:02x}", b))
+                                    .collect();
                                 let ok = got == *want;
                                 ProbeOutcome {
                                     result: if ok { "pass" } else { "fail" },
@@ -365,20 +521,28 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                         }
                     } else {
                         ProbeOutcome {
-                            result: "pass", exit_code: 0,
+                            result: "pass",
+                            exit_code: 0,
                             stdout_digest: sha(&format!("exists:{}", size)),
-                            stderr_digest: sha(""), duration_ms: dur(),
+                            stderr_digest: sha(""),
+                            duration_ms: dur(),
                         }
                     }
                 }
             }
         }
-        ProbeDef::UnixSocket { path, send, expect_contains } => {
+        ProbeDef::UnixSocket {
+            path,
+            send,
+            expect_contains,
+        } => {
             let t0 = Instant::now();
             let dur = || t0.elapsed().as_millis() as u64;
             let err = |msg: String| ProbeOutcome {
-                result: "error", exit_code: -1,
-                stdout_digest: sha(""), stderr_digest: sha(&msg),
+                result: "error",
+                exit_code: -1,
+                stdout_digest: sha(""),
+                stderr_digest: sha(&msg),
                 duration_ms: dur(),
             };
             use std::io::{Read, Write};
@@ -403,7 +567,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                 Err(e) => return err(format!("read: {}", e)),
             }
             let reply = String::from_utf8_lossy(&buf).to_string();
-            let ok = expect_contains.as_ref().map(|c| reply.contains(c)).unwrap_or(true);
+            let ok = expect_contains
+                .as_ref()
+                .map(|c| reply.contains(c))
+                .unwrap_or(true);
             ProbeOutcome {
                 result: if ok { "pass" } else { "fail" },
                 exit_code: if ok { 0 } else { 1 },
@@ -416,8 +583,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
             let t0 = Instant::now();
             let dur = || t0.elapsed().as_millis() as u64;
             let fail = |detail: String| ProbeOutcome {
-                result: "fail", exit_code: 1,
-                stdout_digest: sha(""), stderr_digest: sha(&detail),
+                result: "fail",
+                exit_code: 1,
+                stdout_digest: sha(""),
+                stderr_digest: sha(&detail),
                 duration_ms: dur(),
             };
             let text = match std::fs::read_to_string(path) {
@@ -432,16 +601,21 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                 match lookup_path(&doc, dotted) {
                     Some(got) if got == want => {}
                     Some(got) => {
-                        return fail(format!("contract {}: got {} want {}", dotted,
+                        return fail(format!(
+                            "contract {}: got {} want {}",
+                            dotted,
                             serde_json::to_string(&got).unwrap_or_default(),
-                            serde_json::to_string(want).unwrap_or_default()));
+                            serde_json::to_string(want).unwrap_or_default()
+                        ));
                     }
                     None => return fail(format!("contract {}: missing", dotted)),
                 }
             }
             ProbeOutcome {
-                result: "pass", exit_code: 0,
-                stdout_digest: sha(&text), stderr_digest: sha(""),
+                result: "pass",
+                exit_code: 0,
+                stdout_digest: sha(&text),
+                stderr_digest: sha(""),
                 duration_ms: dur(),
             }
         }
@@ -471,43 +645,86 @@ fn lookup_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
 pub fn from_kv(kv: &std::collections::BTreeMap<String, String>) -> Result<ProbeDef, String> {
     match kv.get("probe_kind").map(|s| s.as_str()).unwrap_or("") {
         "command" => {
-            let exec = kv.get("probe_exec").ok_or("probe_exec required for command")?;
-            Ok(ProbeDef::Command { exec: exec.split(',').map(|s| s.to_string()).collect() })
+            let exec = kv
+                .get("probe_exec")
+                .ok_or("probe_exec required for command")?;
+            Ok(ProbeDef::Command {
+                exec: exec.split(',').map(|s| s.to_string()).collect(),
+            })
         }
         "http" => {
-            let url = kv.get("probe_url").ok_or("probe_url required for http")?.clone();
+            let url = kv
+                .get("probe_url")
+                .ok_or("probe_url required for http")?
+                .clone();
             let method = kv.get("probe_method").cloned().unwrap_or("GET".into());
-            let expect_status = kv.get("probe_expect_status").and_then(|s| s.parse().ok()).unwrap_or(200);
+            let expect_status = kv
+                .get("probe_expect_status")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(200);
             let body_contains = kv.get("probe_expect_body").cloned();
-            Ok(ProbeDef::Http { method, url, expect_status, body_contains })
+            Ok(ProbeDef::Http {
+                method,
+                url,
+                expect_status,
+                body_contains,
+            })
         }
         "shell" => {
-            let script = kv.get("probe_script").ok_or("probe_script required for shell")?.clone();
+            let script = kv
+                .get("probe_script")
+                .ok_or("probe_script required for shell")?
+                .clone();
             Ok(ProbeDef::Shell { script })
         }
         "file" => {
-            let path = kv.get("probe_path").ok_or("probe_path required for file")?.clone();
+            let path = kv
+                .get("probe_path")
+                .ok_or("probe_path required for file")?
+                .clone();
             let expect_hash = kv.get("probe_hash").cloned();
             let min_size = kv.get("probe_min_size").and_then(|s| s.parse().ok());
-            Ok(ProbeDef::File { path, expect_hash, min_size })
+            Ok(ProbeDef::File {
+                path,
+                expect_hash,
+                min_size,
+            })
         }
         "unixsocket" => {
-            let path = kv.get("probe_path").ok_or("probe_path required for unixsocket")?.clone();
+            let path = kv
+                .get("probe_path")
+                .ok_or("probe_path required for unixsocket")?
+                .clone();
             let send = kv.get("probe_send").cloned();
             let expect_contains = kv.get("probe_expect").cloned();
-            Ok(ProbeDef::UnixSocket { path, send, expect_contains })
+            Ok(ProbeDef::UnixSocket {
+                path,
+                send,
+                expect_contains,
+            })
         }
         "contract" => {
-            let path = kv.get("probe_path").ok_or("probe_path required for contract")?.clone();
-            let expect_s = kv.get("probe_expect_json").ok_or("probe_expect_json required for contract")?;
+            let path = kv
+                .get("probe_path")
+                .ok_or("probe_path required for contract")?
+                .clone();
+            let expect_s = kv
+                .get("probe_expect_json")
+                .ok_or("probe_expect_json required for contract")?;
             let expect_obj: Map<String, Value> = serde_json::from_str(expect_s)
                 .map_err(|e| format!("bad probe_expect_json: {}", e))?;
             if expect_obj.is_empty() {
                 return Err("contract probe needs at least one expected field".into());
             }
-            Ok(ProbeDef::Contract { path, expect: expect_obj.into_iter().collect() })
+            Ok(ProbeDef::Contract {
+                path,
+                expect: expect_obj.into_iter().collect(),
+            })
         }
-        other => Err(format!("probe_kind must be command|http|shell|file|unixsocket|contract, got {:?}", other)),
+        other => Err(format!(
+            "probe_kind must be command|http|shell|file|unixsocket|contract, got {:?}",
+            other
+        )),
     }
 }
 
@@ -532,7 +749,11 @@ mod tests {
     #[test]
     fn file_probe_exists() {
         let p = tmpfile("exists", b"hello");
-        let d = ProbeDef::File { path: p.to_str().unwrap().into(), expect_hash: None, min_size: None };
+        let d = ProbeDef::File {
+            path: p.to_str().unwrap().into(),
+            expect_hash: None,
+            min_size: None,
+        };
         let o = execute(&d);
         assert_eq!(o.result, "pass");
         std::fs::remove_file(&p).unwrap();
@@ -540,7 +761,11 @@ mod tests {
 
     #[test]
     fn file_probe_missing_fails() {
-        let d = ProbeDef::File { path: "/nonexistent/pl-probe-xyz".into(), expect_hash: None, min_size: None };
+        let d = ProbeDef::File {
+            path: "/nonexistent/pl-probe-xyz".into(),
+            expect_hash: None,
+            min_size: None,
+        };
         assert_eq!(execute(&d).result, "fail");
     }
 
@@ -548,12 +773,20 @@ mod tests {
     fn file_probe_hash_match_and_mismatch() {
         let p = tmpfile("hash", b"abc");
         use sha2::{Digest, Sha256};
-        let h: String = Sha256::digest(b"abc").iter().map(|b| format!("{:02x}", b)).collect();
-        let good = ProbeDef::File { path: p.to_str().unwrap().into(), expect_hash: Some(h), min_size: None };
+        let h: String = Sha256::digest(b"abc")
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        let good = ProbeDef::File {
+            path: p.to_str().unwrap().into(),
+            expect_hash: Some(h),
+            min_size: None,
+        };
         assert_eq!(execute(&good).result, "pass");
         let bad = ProbeDef::File {
             path: p.to_str().unwrap().into(),
-            expect_hash: Some("00".repeat(32)), min_size: None,
+            expect_hash: Some("00".repeat(32)),
+            min_size: None,
         };
         assert_eq!(execute(&bad).result, "fail");
         std::fs::remove_file(&p).unwrap();
@@ -562,7 +795,11 @@ mod tests {
     #[test]
     fn file_probe_min_size() {
         let p = tmpfile("size", b"12345");
-        let d = ProbeDef::File { path: p.to_str().unwrap().into(), expect_hash: None, min_size: Some(10) };
+        let d = ProbeDef::File {
+            path: p.to_str().unwrap().into(),
+            expect_hash: None,
+            min_size: Some(10),
+        };
         assert_eq!(execute(&d).result, "fail");
         std::fs::remove_file(&p).unwrap();
     }
@@ -571,7 +808,10 @@ mod tests {
     fn contract_probe_match_and_mismatch() {
         let p = tmpfile("contract", br#"{"deploy":{"target":"prod","replicas":3}}"#);
         let ps = p.to_str().unwrap().to_string();
-        let mk = |expect: Vec<(String, Value)>| ProbeDef::Contract { path: ps.clone(), expect };
+        let mk = |expect: Vec<(String, Value)>| ProbeDef::Contract {
+            path: ps.clone(),
+            expect,
+        };
         let good = mk(vec![
             ("deploy.target".into(), serde_json::json!("prod")),
             ("deploy.replicas".into(), serde_json::json!(3)),
@@ -614,7 +854,8 @@ mod tests {
     fn unixsocket_probe_missing_fails_gracefully() {
         let d = ProbeDef::UnixSocket {
             path: "/nonexistent/pl-probe.sock".into(),
-            send: None, expect_contains: None,
+            send: None,
+            expect_contains: None,
         };
         // connect error -> "error", never a panic, never a pass
         assert_eq!(execute(&d).result, "error");
@@ -623,12 +864,32 @@ mod tests {
     #[test]
     fn probe_roundtrip_to_value_parse() {
         let defs = vec![
-            ProbeDef::Command { exec: vec!["true".into()] },
-            ProbeDef::Http { method: "GET".into(), url: "http://x/".into(), expect_status: 200, body_contains: None },
-            ProbeDef::Shell { script: "true".into() },
-            ProbeDef::File { path: "/tmp/x".into(), expect_hash: Some("ab".into()), min_size: Some(3) },
-            ProbeDef::UnixSocket { path: "/tmp/s".into(), send: Some("hi".into()), expect_contains: Some("ok".into()) },
-            ProbeDef::Contract { path: "/tmp/c.json".into(), expect: vec![("a".into(), serde_json::json!(1))] },
+            ProbeDef::Command {
+                exec: vec!["true".into()],
+            },
+            ProbeDef::Http {
+                method: "GET".into(),
+                url: "http://x/".into(),
+                expect_status: 200,
+                body_contains: None,
+            },
+            ProbeDef::Shell {
+                script: "true".into(),
+            },
+            ProbeDef::File {
+                path: "/tmp/x".into(),
+                expect_hash: Some("ab".into()),
+                min_size: Some(3),
+            },
+            ProbeDef::UnixSocket {
+                path: "/tmp/s".into(),
+                send: Some("hi".into()),
+                expect_contains: Some("ok".into()),
+            },
+            ProbeDef::Contract {
+                path: "/tmp/c.json".into(),
+                expect: vec![("a".into(), serde_json::json!(1))],
+            },
         ];
         for d in defs {
             let v = to_value(&d);

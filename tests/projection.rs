@@ -3,7 +3,7 @@
 //! Python reference (`../projection.py`) via subprocess and compare at the
 //! `serde_json::Value` level after normalizing `_meta.builder`/`built_at`.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -136,12 +136,10 @@ fn t009_1_fixture_differential() {
     let rs_doc: Value = serde_json::from_str(&std::fs::read_to_string(&rs_out).unwrap()).unwrap();
     // builder identity MUST differ
     assert_ne!(py_doc["_meta"]["builder"], rs_doc["_meta"]["builder"]);
-    assert!(
-        rs_doc["_meta"]["builder"]
-            .as_str()
-            .unwrap()
-            .starts_with("pl project v")
-    );
+    assert!(rs_doc["_meta"]["builder"]
+        .as_str()
+        .unwrap()
+        .starts_with("pl project v"));
     assert_value_equal(&py_doc, &rs_doc, "fixture");
 
     // spot-check the interesting derived state
@@ -190,7 +188,10 @@ fn t009_2_real_ledger_differential() {
     let py_doc: Value = serde_json::from_str(&std::fs::read_to_string(&py_out).unwrap()).unwrap();
     let rs_doc: Value = serde_json::from_str(&std::fs::read_to_string(&rs_out).unwrap()).unwrap();
     assert_value_equal(&py_doc, &rs_doc, "real ledger");
-    assert_eq!(rs_doc["claims"].as_object().unwrap().len(), 17);
+    // The proof-ledger/ledger.jsonl is live (lanes append claims); pin the
+    // count against the Python reference build, not a magic number.
+    let n_claims = py_doc["claims"].as_object().unwrap().len();
+    assert_eq!(rs_doc["claims"].as_object().unwrap().len(), n_claims);
 
     // Campaign-ledger stress: different record schema (no `kind`, no
     // `hash` on the tail record), so both implementations must agree on the
@@ -242,8 +243,8 @@ fn t009_2_real_ledger_differential() {
 #[test]
 fn t009_3_no_torn_reads() {
     use pl::projection;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     let d = tmpdir("t3");
     let real = crate_dir().join("..").join("ledger.jsonl");
@@ -254,11 +255,20 @@ fn t009_3_no_torn_reads() {
 
     // seed one complete build so readers never race a missing file
     projection::build(&lp, &op, "seed-build", None).unwrap();
+    // The ledger is live (lanes append claims); derive the expected claim
+    // count from the seed build instead of hardcoding it.
+    let n_claims = projection::read_projection(&op)
+        .unwrap()
+        .get("claims")
+        .and_then(|c| c.as_object())
+        .map(|c| c.len())
+        .unwrap();
 
     let bad = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(AtomicUsize::new(0));
     let lp_a = Arc::new(lp);
     let op_a = Arc::new(op);
+    let n_claims_a = Arc::new(n_claims);
 
     // 4 writers x 30 builds (same scale as the Python proof)
     let writers: Vec<_> = (0..4)
@@ -278,6 +288,7 @@ fn t009_3_no_torn_reads() {
         .map(|_| {
             let (op, bad, seen) = (Arc::clone(&op_a), Arc::clone(&bad), Arc::clone(&seen));
             let tip = tip_hash.clone();
+            let n_claims = Arc::clone(&n_claims_a);
             std::thread::spawn(move || {
                 for _ in 0..150 {
                     match projection::read_projection(&op) {
@@ -292,7 +303,7 @@ fn t009_3_no_torn_reads() {
                                     .get("claims")
                                     .and_then(|c| c.as_object())
                                     .map(|c| c.len())
-                                    == Some(17);
+                                    == Some(*n_claims);
                             if ok {
                                 seen.fetch_add(1, Ordering::Relaxed);
                             } else {

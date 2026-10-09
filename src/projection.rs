@@ -6,7 +6,7 @@
 //!
 //! `derive_ops` is pure: it reads the doc, never mutates it.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub const SCHEMA: u64 = 1;
@@ -49,6 +49,10 @@ pub enum Error {
     Patch { msg: String },
     /// Schema refusal: a projection doc we do not understand.
     Schema { msg: String },
+    /// Incremental continuity failure: the ledger was rotated/shrunk since
+    /// the projection was built (SPEC-GAP-PL-010). Fail-closed: the caller
+    /// either falls back to full replay (loud) or refuses outright.
+    Continuity { path: String, msg: String },
 }
 
 impl Error {
@@ -58,6 +62,7 @@ impl Error {
         match self {
             Error::Io { .. } | Error::Read { .. } | Error::Patch { .. } => 3,
             Error::Schema { .. } => 4,
+            Error::Continuity { .. } => 3,
         }
     }
 
@@ -98,6 +103,9 @@ impl std::fmt::Display for Error {
             }
             Error::Patch { msg } => write!(f, "projection: patch failed: {}", msg),
             Error::Schema { msg } => write!(f, "projection: schema refused: {}", msg),
+            Error::Continuity { path, msg } => {
+                write!(f, "projection: {}: continuity check failed: {}", path, msg)
+            }
         }
     }
 }
@@ -630,19 +638,59 @@ pub fn ledger_tip(path: &Path) -> Result<(Option<String>, usize), Error> {
 }
 
 /// Replay the ledger into the projection file. Returns the built doc.
+/// Full replay always — the explicit primitive. For the checkpointed
+/// incremental path see [`build_incremental`].
 pub fn build(
     ledger: &Path,
     out: &Path,
     built_at: &str,
     dump_patches: Option<&Path>,
 ) -> Result<Value, Error> {
+    let (doc, _) = full_replay_into(ledger, out, built_at, dump_patches, false)?;
+    Ok(doc)
+}
+
+/// Shared full-replay core: parse the whole ledger, fold from scratch,
+/// optionally stamp `_meta.rebuilt_from`, write the patch dump and the
+/// atomic output. Returns (doc, records_replayed).
+fn full_replay_into(
+    ledger: &Path,
+    out: &Path,
+    built_at: &str,
+    dump_patches: Option<&Path>,
+    stamp_rebuilt: bool,
+) -> Result<(Value, usize), Error> {
     let records = read_ledger(ledger)?;
-    let (doc, patch_log) = replay(&records, built_at)?;
+    let n = records.len();
+    let (mut doc, patch_log) = replay(&records, built_at)?;
+    if stamp_rebuilt {
+        doc.as_object_mut()
+            .expect("replay returns an object")
+            .get_mut("_meta")
+            .expect("replay sets _meta")
+            .as_object_mut()
+            .expect("_meta is an object")
+            .insert("rebuilt_from".into(), json!("full"));
+    }
+    write_patch_dump(dump_patches, &patch_log, 0)?;
+    atomic_write_json(out, &doc)?;
+    Ok((doc, n))
+}
+
+/// Write the `--dump-patches` JSONL. `base` is the record index offset so
+/// incremental builds emit the true ledger indices of the tail ops.
+fn write_patch_dump(
+    dump_patches: Option<&Path>,
+    patch_log: &[Vec<PatchOp>],
+    base: usize,
+) -> Result<(), Error> {
     if let Some(dp) = dump_patches {
         let mut s = String::new();
-        for (i, ops) in patch_log.iter().enumerate() {
-            let entry =
-                json!({"record": i, "ops": ops.iter().map(|o| o.to_json()).collect::<Vec<_>>()});
+        for (k, ops) in patch_log.iter().enumerate() {
+            let entry = json!({
+                "record": base + k,
+                "ops": ops.iter().map(|o| o.to_json()).collect::<Vec<_>>(),
+            });
             s.push_str(
                 &serde_json::to_string(&entry)
                     .map_err(|e| Error::patch(format!("serialize patch log: {}", e)))?,
@@ -651,8 +699,283 @@ pub fn build(
         }
         std::fs::write(dp, s).map_err(|e| Error::io(dp, e))?;
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Incremental tail-replay (SPEC-GAP-PL-010)
+//
+// The projection doc is its own checkpoint: `_meta.ledger_records` (N) and
+// `_meta.ledger_hash` (tip built from). No sidecar file — there is nothing
+// to desync. The continuity check (record N-1's hash == stored tip) IS the
+// integrity proof; on mismatch we never guess.
+
+/// Options for [`build_incremental`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuildOptions {
+    /// Refuse (hard [`Error::Continuity`], exit 3) instead of the default
+    /// loud full-replay fallback when the continuity check fails.
+    pub no_full_fallback: bool,
+    /// Ignore any existing projection and replay from scratch.
+    pub force_full: bool,
+}
+
+/// How a [`build_incremental`] call resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    /// No usable checkpoint (missing/corrupt/schema projection) or
+    /// `force_full` — the whole ledger was replayed.
+    Full,
+    /// The ledger was rotated/shrunk vs the checkpoint and the loud
+    /// full-replay fallback fired (`_meta.rebuilt_from == "full"`).
+    FallbackFull,
+    /// Tail records `[N..]` were replayed onto the existing projection.
+    Incremental,
+    /// The projection was already current — nothing was written.
+    NoOp,
+}
+
+impl BuildMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BuildMode::Full => "full",
+            BuildMode::FallbackFull => "fallback_full",
+            BuildMode::Incremental => "incremental",
+            BuildMode::NoOp => "noop",
+        }
+    }
+}
+
+/// Outcome of [`build_incremental`].
+#[derive(Debug)]
+pub struct BuildReport {
+    pub mode: BuildMode,
+    pub doc: Value,
+    /// Records replayed in this call (0 for [`BuildMode::NoOp`]).
+    pub applied: usize,
+    /// Set when `mode == FallbackFull`: why the fallback fired.
+    pub fallback_reason: Option<String>,
+}
+
+/// Non-blank ledger lines as (1-based physical line number, text).
+/// Indices into this vec are the record indices `read_ledger` would assign
+/// (it skips blanks the same way), but the lines are NOT parsed here — the
+/// incremental path parses only the continuity record and the tail.
+fn record_lines(path: &Path) -> Result<Vec<(usize, String)>, Error> {
+    let raw = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text =
+        String::from_utf8(raw).map_err(|e| Error::read(path, 0, format!("not UTF-8: {}", e)))?;
+    Ok(text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let t = l.trim();
+            (!t.is_empty()).then(|| (i + 1, t.to_string()))
+        })
+        .collect())
+}
+
+fn parse_record_line(
+    ledger: &Path,
+    lineno: usize,
+    text: &str,
+) -> Result<Map<String, Value>, Error> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| Error::read(ledger, lineno, format!("bad JSON: {}", e)))?;
+    match v {
+        Value::Object(m) => Ok(m),
+        _ => Err(Error::read(ledger, lineno, "top-level must be an object")),
+    }
+}
+
+fn record_hash(rec: &Map<String, Value>) -> Option<String> {
+    rec.get("hash")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+/// A usable checkpoint: (projection doc, record count N, tip hash).
+/// Anything else (missing/corrupt/schema/degenerate) is `None`, and the
+/// caller falls back to full replay — the projection is a cache, and a
+/// cache that cannot be trusted is rebuilt, not guessed at.
+fn read_checkpoint(out: &Path) -> Option<(Value, u64, Option<String>)> {
+    let text = match std::fs::read_to_string(out) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    if doc.get("schema").and_then(|v| v.as_u64()) != Some(SCHEMA) {
+        return None;
+    }
+    let meta = doc.get("_meta").and_then(|v| v.as_object());
+    let n = meta
+        .and_then(|m| m.get("ledger_records"))
+        .and_then(|v| v.as_u64())?;
+    let h = meta
+        .and_then(|m| m.get("ledger_hash"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Some((doc, n, h))
+}
+
+/// Checkpointed build: replay only the tail when the existing projection
+/// is a trustworthy checkpoint, otherwise full replay (loud) or refusal.
+///
+/// Algorithm (per the PL-010 work order §1.1):
+/// 1. Load the existing projection (lock-free); it is its own checkpoint.
+/// 2. `N = _meta.ledger_records`. Fail-closed continuity check: record
+///    N-1's hash must equal `_meta.ledger_hash`.
+/// 3. Replay records `[N..]` through the same `derive_ops`/`apply_patch`
+///    path (true record indices feed `derive_ops` for error context).
+/// 4. Update `_meta`, atomic flock+tmp+fsync+rename write.
+/// 5. `N == current count` → no write at all (idempotent).
+///
+/// The ledger is snapshotted at read time; records appended while the
+/// build runs appear in the next build (same semantics as full replay).
+pub fn build_incremental(
+    ledger: &Path,
+    out: &Path,
+    built_at: &str,
+    dump_patches: Option<&Path>,
+    opts: &BuildOptions,
+) -> Result<BuildReport, Error> {
+    if opts.force_full {
+        let (doc, applied) = full_replay_into(ledger, out, built_at, dump_patches, false)?;
+        return Ok(BuildReport {
+            mode: BuildMode::Full,
+            doc,
+            applied,
+            fallback_reason: None,
+        });
+    }
+
+    let ckpt = read_checkpoint(out);
+    let (mut doc, n, ck_hash) = match ckpt {
+        Some(t) => t,
+        None => {
+            // No usable checkpoint: missing, corrupt, schema-refused, or
+            // degenerate. Loud about it, then full replay — never guess.
+            eprintln!(
+                "projection: {}: no usable checkpoint (missing/corrupt/schema) — full replay",
+                out.display()
+            );
+            let (doc, applied) = full_replay_into(ledger, out, built_at, dump_patches, false)?;
+            return Ok(BuildReport {
+                mode: BuildMode::Full,
+                doc,
+                applied,
+                fallback_reason: None,
+            });
+        }
+    };
+
+    // Degenerate checkpoint (0 records): incremental == full replay.
+    if n == 0 {
+        let (doc, applied) = full_replay_into(ledger, out, built_at, dump_patches, false)?;
+        return Ok(BuildReport {
+            mode: BuildMode::Full,
+            doc,
+            applied,
+            fallback_reason: None,
+        });
+    }
+    let n_usize = n as usize;
+
+    // Lazy line scan: parse only the continuity record and the tail.
+    // Reaching the tail is O(file size); parsing is O(tail).
+    let lines = record_lines(ledger)?;
+    let total = lines.len();
+
+    // Fail-closed continuity check: the ledger must still contain the
+    // exact prefix the projection was built from.
+    let continuous = if total < n_usize {
+        false
+    } else {
+        let (lno, text) = &lines[n_usize - 1];
+        let rec = parse_record_line(ledger, *lno, text)?;
+        record_hash(&rec) == ck_hash
+    };
+    if !continuous {
+        let reason = format!(
+            "projection was built from {} records ending {:?}, ledger now has {} records",
+            n,
+            ck_hash.as_deref().unwrap_or("<null>"),
+            total,
+        );
+        if opts.no_full_fallback {
+            return Err(Error::Continuity {
+                path: ledger.display().to_string(),
+                msg: reason,
+            });
+        }
+        // Loud fallback: stderr AND a `_meta.rebuilt_from` note naming it.
+        // Silent fallback would hide ledger rewrites — never do that.
+        eprintln!(
+            "projection: {}: CONTINUITY CHECK FAILED ({}) — falling back to full replay",
+            ledger.display(),
+            reason,
+        );
+        let (doc, applied) = full_replay_into(ledger, out, built_at, dump_patches, true)?;
+        return Ok(BuildReport {
+            mode: BuildMode::FallbackFull,
+            doc,
+            applied,
+            fallback_reason: Some(reason),
+        });
+    }
+
+    if total == n_usize {
+        // Idempotent no-op: already current. No write — mtime untouched,
+        // no lock churn. The caller reports "current" on stderr.
+        return Ok(BuildReport {
+            mode: BuildMode::NoOp,
+            doc,
+            applied: 0,
+            fallback_reason: None,
+        });
+    }
+
+    // Replay the tail through the identical derive/apply path.
+    let mut tail_log: Vec<Vec<PatchOp>> = Vec::new();
+    let mut tip: Option<String> = None;
+    for (k, (lno, text)) in lines.iter().enumerate().skip(n_usize) {
+        let rec = parse_record_line(ledger, *lno, text)?;
+        tip = record_hash(&rec);
+        let ops = derive_ops(&rec, &doc, k)?;
+        apply_patch(&mut doc, &ops)?;
+        tail_log.push(ops);
+    }
+    let applied = tail_log.len();
+    {
+        let meta = doc
+            .as_object_mut()
+            .expect("checkpoint is an object")
+            .get_mut("_meta")
+            .expect("checkpoint has _meta")
+            .as_object_mut()
+            .expect("_meta is an object");
+        meta.insert(
+            "ledger_hash".into(),
+            tip.map(Value::String).unwrap_or(Value::Null),
+        );
+        meta.insert("ledger_records".into(), json!(total as u64));
+        meta.insert("built_at".into(), json!(built_at));
+        // `builder` deliberately unchanged per the work order §1.1: the
+        // checkpoint was authored by that builder; the tail-replay only
+        // extends it. (Differential tests normalize builder/built_at.)
+        meta.remove("rebuilt_from");
+    }
+    write_patch_dump(dump_patches, &tail_log, n_usize)?;
     atomic_write_json(out, &doc)?;
-    Ok(doc)
+    Ok(BuildReport {
+        mode: BuildMode::Incremental,
+        doc,
+        applied,
+        fallback_reason: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -759,6 +1082,9 @@ pub fn check(ledger: &Path, out: &Path) -> Result<CheckOutcome, Error> {
             }),
         })
     } else {
+        // SPEC-GAP-PL-010 (AC-6): the stale report carries `behind_by`
+        // (record-count delta) — cheap, both counts are known here.
+        let behind_by = proj_n.map(|p| tip_n as i64 - p as i64);
         Ok(CheckOutcome {
             status: CheckStatus::Stale,
             report: json!({
@@ -767,6 +1093,7 @@ pub fn check(ledger: &Path, out: &Path) -> Result<CheckOutcome, Error> {
                 "ledger_records": tip_n,
                 "projection_hash": proj_hash,
                 "projection_records": proj_n,
+                "behind_by": behind_by,
             }),
         })
     }
@@ -913,12 +1240,10 @@ mod tests {
         assert_eq!(doc["_meta"]["ledger_hash"], json!("h1"));
         assert_eq!(doc["_meta"]["ledger_records"], json!(1));
         assert_eq!(doc["_meta"]["built_at"], json!("2026-10-09T00:00:00Z"));
-        assert!(
-            doc["_meta"]["builder"]
-                .as_str()
-                .unwrap()
-                .starts_with("pl project v")
-        );
+        assert!(doc["_meta"]["builder"]
+            .as_str()
+            .unwrap()
+            .starts_with("pl project v"));
         assert_eq!(doc["schema"], json!(1));
     }
 

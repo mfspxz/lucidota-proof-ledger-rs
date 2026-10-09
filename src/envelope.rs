@@ -45,7 +45,7 @@
 //! migration needs no envelope v2.
 
 use crate::canon;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 pub const ENV_VERSION: &str = "lucidota-receipt/1";
 pub const GENESIS: &str = "GENESIS";
@@ -65,8 +65,9 @@ fn sig_key_path() -> std::path::PathBuf {
 /// Read the 32-byte authority key (hex-encoded in the locked file).
 /// The key VALUE is never logged and never embedded in error strings.
 fn read_key() -> Result<[u8; 32], String> {
-    let t = std::fs::read_to_string(sig_key_path())
-        .map_err(|_| "envelope: authority key unavailable — cannot mint or authenticate envelopes".to_string())?;
+    let t = std::fs::read_to_string(sig_key_path()).map_err(|_| {
+        "envelope: authority key unavailable — cannot mint or authenticate envelopes".to_string()
+    })?;
     let t = t.trim();
     if t.len() != 64 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("envelope: authority key malformed (want 64 hex chars)".to_string());
@@ -139,7 +140,11 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
 /// Mint a sig string for canonical envelope bytes (envelope minus seal/sig).
 /// Key-injectable for hermetic tests; `wrap` reads the key file.
 pub fn sign_bytes(key: &[u8], canonical_nosig: &str) -> String {
-    format!("{}:{}", SIG_ALG, hex(&hmac_sha256(key, canonical_nosig.as_bytes())))
+    format!(
+        "{}:{}",
+        SIG_ALG,
+        hex(&hmac_sha256(key, canonical_nosig.as_bytes()))
+    )
 }
 
 /// Check a sig string against canonical envelope bytes. Key-injectable.
@@ -172,6 +177,7 @@ fn sig_input(env: &Map<String, Value>) -> Result<String, String> {
 
 /// Seal a payload into an envelope. `prev_hash` links the chain.
 /// Reads the authority key file; fails closed when the key is unavailable.
+#[tracing::instrument(name = "envelope.wrap", skip(payload), fields(actor = %actor, claim_id = %claim_id, status = %status), err)]
 pub fn wrap(
     actor: &str,
     claim_id: &str,
@@ -266,6 +272,7 @@ pub fn wrap_with(
 /// Verify one envelope: version, status vocabulary, AUTHENTICITY (sig),
 /// payload binding, seal. Missing/invalid sig is a hard failure.
 /// Does NOT check chain continuity — use verify_chain for a sequence.
+#[tracing::instrument(name = "envelope.verify", skip(env), err)]
 pub fn verify(env: &Map<String, Value>) -> Result<(), String> {
     let key = read_key()?;
     verify_with(&key, env)
@@ -321,6 +328,7 @@ pub fn verify_with(key: &[u8], env: &Map<String, Value>) -> Result<(), String> {
 
 /// Verify a sequence: each envelope valid and prev_hash linked.
 /// Reads the authority key file.
+#[tracing::instrument(name = "envelope.verify_chain", skip(envs), fields(count = envs.len()), err)]
 pub fn verify_chain(envs: &[Map<String, Value>]) -> Result<(), String> {
     let key = read_key()?;
     verify_chain_with(&key, envs)
@@ -359,11 +367,23 @@ mod tests {
     const WRONG_KEY: [u8; 32] = [0xa5; 32];
 
     fn payload() -> Map<String, Value> {
-        json!({"kind":"assertion","claim_id":"c1","state":"implemented"}).as_object().unwrap().clone()
+        json!({"kind":"assertion","claim_id":"c1","state":"implemented"})
+            .as_object()
+            .unwrap()
+            .clone()
     }
 
     fn wrapped() -> Map<String, Value> {
-        wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), GENESIS, "2026-10-08T19:00:00Z").unwrap()
+        wrap_with(
+            &TEST_KEY,
+            "luci",
+            "c1",
+            "claimed",
+            payload(),
+            GENESIS,
+            "2026-10-08T19:00:00Z",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -390,8 +410,11 @@ mod tests {
         let attacker_sig = sign_bytes(&WRONG_KEY, &sig_input(&e).unwrap());
         e.insert("sig".into(), json!(attacker_sig));
         let seal = canon::hash_record(&Value::Object({
-            let mut m = e.clone(); m.remove("seal"); m
-        })).unwrap();
+            let mut m = e.clone();
+            m.remove("seal");
+            m
+        }))
+        .unwrap();
         e.insert("seal".into(), json!(seal));
         let err = verify_with(&TEST_KEY, &e).unwrap_err();
         assert!(err.contains("sig mismatch"), "unexpected: {}", err);
@@ -403,8 +426,11 @@ mod tests {
         let mut e = wrapped();
         e.remove("sig");
         let seal = canon::hash_record(&Value::Object({
-            let mut m = e.clone(); m.remove("seal"); m
-        })).unwrap();
+            let mut m = e.clone();
+            m.remove("seal");
+            m
+        }))
+        .unwrap();
         e.insert("seal".into(), json!(seal));
         let err = verify_with(&TEST_KEY, &e).unwrap_err();
         assert!(err.contains("missing sig"), "unexpected: {}", err);
@@ -417,8 +443,11 @@ mod tests {
         e.insert("sig".into(), json!(sig.replacen("HS256", "Ed25519", 1)));
         // re-seal so only the alg trips
         let seal = canon::hash_record(&Value::Object({
-            let mut m = e.clone(); m.remove("seal"); m
-        })).unwrap();
+            let mut m = e.clone();
+            m.remove("seal");
+            m
+        }))
+        .unwrap();
         e.insert("seal".into(), json!(seal));
         let err = verify_with(&TEST_KEY, &e).unwrap_err();
         assert!(err.contains("unsupported sig alg"), "unexpected: {}", err);
@@ -426,8 +455,20 @@ mod tests {
 
     #[test]
     fn tampered_payload_rejected() {
-        let mut e = wrap_with(&TEST_KEY, "luci", "c1", "established", payload(), GENESIS, "2026-10-08T19:00:00Z").unwrap();
-        e.get_mut("payload").unwrap().as_object_mut().unwrap()
+        let mut e = wrap_with(
+            &TEST_KEY,
+            "luci",
+            "c1",
+            "established",
+            payload(),
+            GENESIS,
+            "2026-10-08T19:00:00Z",
+        )
+        .unwrap();
+        e.get_mut("payload")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
             .insert("state".into(), json!("proven"));
         assert!(verify_with(&TEST_KEY, &e).is_err());
     }
@@ -444,9 +485,17 @@ mod tests {
     #[test]
     fn invisible_only_actor_rejected() {
         for bad in [
-            "", "\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}",
-            "\u{180E}", "\u{FEFF}", " \u{200B}\t\u{FEFF} ",
-            "   ", "\t\n", "\u{00A0}",
+            "",
+            "\u{200B}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{2060}",
+            "\u{180E}",
+            "\u{FEFF}",
+            " \u{200B}\t\u{FEFF} ",
+            "   ",
+            "\t\n",
+            "\u{00A0}",
         ] {
             assert!(
                 wrap_with(&TEST_KEY, bad, "c1", "claimed", payload(), GENESIS, "t").is_err(),
@@ -468,7 +517,13 @@ mod tests {
     #[test]
     fn visible_identities_accepted() {
         // Mixed invisible + one visible char passes; normal ids pass.
-        for good in ["luci", " s ", "a\u{200B}", "\u{FEFF}operator-1", "user@example"] {
+        for good in [
+            "luci",
+            " s ",
+            "a\u{200B}",
+            "\u{FEFF}operator-1",
+            "user@example",
+        ] {
             assert!(
                 wrap_with(&TEST_KEY, good, "c1", "claimed", payload(), GENESIS, "t").is_ok(),
                 "visible identity {good:?} must be accepted"
@@ -489,7 +544,16 @@ mod tests {
     #[test]
     fn chain_break_detected() {
         let e1 = wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), GENESIS, "t1").unwrap();
-        let e2 = wrap_with(&TEST_KEY, "luci", "c1", "authorized", payload(), GENESIS, "t2").unwrap();
+        let e2 = wrap_with(
+            &TEST_KEY,
+            "luci",
+            "c1",
+            "authorized",
+            payload(),
+            GENESIS,
+            "t2",
+        )
+        .unwrap();
         assert!(verify_chain_with(&TEST_KEY, &[e1, e2]).is_err());
     }
 
@@ -498,7 +562,16 @@ mod tests {
         // attacker splices one forged envelope into an otherwise valid chain
         let e1 = wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), GENESIS, "t1").unwrap();
         let s1 = e1["seal"].as_str().unwrap().to_string();
-        let mut evil = wrap_with(&WRONG_KEY, "mallory", "c1", "established", payload(), &s1, "t2").unwrap();
+        let mut evil = wrap_with(
+            &WRONG_KEY,
+            "mallory",
+            "c1",
+            "established",
+            payload(),
+            &s1,
+            "t2",
+        )
+        .unwrap();
         // attacker presents it as authority-sealed: chain links, sig is foreign
         let _ = &mut evil;
         assert!(verify_chain_with(&TEST_KEY, &[e1, evil]).is_err());

@@ -9,21 +9,14 @@ use std::io::Write;
 pub const SCHEMA: i64 = 1;
 pub const GENESIS: &str = "GENESIS";
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
+    #[error("io: {0}")]
     Io(String),
+    #[error("AUDIT FAIL ledger line {line}: {msg}")]
     Corrupt { line: usize, msg: String },
+    #[error("AUDIT FAIL chain line {line}: {msg}")]
     Chain { line: usize, msg: String },
-}
-
-impl std::fmt::Display for LedgerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LedgerError::Io(m) => write!(f, "io: {}", m),
-            LedgerError::Corrupt { line, msg } => write!(f, "AUDIT FAIL ledger line {}: {}", line, msg),
-            LedgerError::Chain { line, msg } => write!(f, "AUDIT FAIL chain line {}: {}", line, msg),
-        }
-    }
 }
 
 pub fn ledger_path() -> String {
@@ -34,6 +27,7 @@ pub fn ledger_path() -> String {
 /// Invalid line -> hard failure (I3: no silent corruption).
 /// A non-empty file whose final line is not newline-terminated is reported
 /// as TRUNCATED, not silently accepted.
+#[tracing::instrument(name = "ledger.read_strict", fields(path = %ledger_path()), err)]
 pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
     let path = ledger_path();
     let raw = match fs::read(&path) {
@@ -46,11 +40,13 @@ pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
         let ln = raw.iter().filter(|b| **b == b'\n').count() + 1;
         return Err(LedgerError::Corrupt {
             line: ln,
-            msg: "truncated: final line not newline-terminated (partial write?) — run `pl repair`".into(),
+            msg: "truncated: final line not newline-terminated (partial write?) — run `pl repair`"
+                .into(),
         });
     }
     let text = String::from_utf8(raw).map_err(|e| LedgerError::Corrupt {
-        line: 0, msg: format!("not UTF-8: {}", e),
+        line: 0,
+        msg: format!("not UTF-8: {}", e),
     })?;
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -59,17 +55,24 @@ pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
         if t.is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(t)
-            .map_err(|e| LedgerError::Corrupt { line: ln, msg: format!("invalid JSON: {}", e) })?;
-        let m = v.as_object().ok_or_else(|| LedgerError::Corrupt {
-            line: ln, msg: "top-level must be an object".into(),
-        })?.clone();
+        let v: Value = serde_json::from_str(t).map_err(|e| LedgerError::Corrupt {
+            line: ln,
+            msg: format!("invalid JSON: {}", e),
+        })?;
+        let m = v
+            .as_object()
+            .ok_or_else(|| LedgerError::Corrupt {
+                line: ln,
+                msg: "top-level must be an object".into(),
+            })?
+            .clone();
         match m.get("schema").and_then(|v| v.as_i64()) {
             Some(1) => {}
             other => {
                 return Err(LedgerError::Corrupt {
-                    line: ln, msg: format!("unsupported schema: {:?}", other),
-                })
+                    line: ln,
+                    msg: format!("unsupported schema: {:?}", other),
+                });
             }
         }
         out.push(m);
@@ -78,8 +81,12 @@ pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
 }
 
 fn tail_hash(entries: &[Map<String, Value>]) -> String {
-    entries.last().and_then(|e| e.get("hash")).and_then(|v| v.as_str())
-        .unwrap_or(GENESIS).to_string()
+    entries
+        .last()
+        .and_then(|e| e.get("hash"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(GENESIS)
+        .to_string()
 }
 
 /// File locking: real on host, no-op on wasm32 (the WASM governor core
@@ -102,10 +109,14 @@ fn unlock(_f: &std::fs::File) -> std::io::Result<()> {
 }
 
 /// Append with exclusive lock, chain link, fsync. All-or-nothing.
+#[tracing::instrument(name = "ledger.append", skip(e), fields(kind = e.get("kind").and_then(|v| v.as_str()).unwrap_or("?")), err)]
 pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
-
     let path = ledger_path();
-    let mut f = OpenOptions::new().create(true).read(true).append(true).open(&path)
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
         .map_err(|e| LedgerError::Io(e.to_string()))?;
     lock_exclusive(&f).map_err(|e| LedgerError::Io(format!("lock: {}", e)))?;
     let result = (|| -> Result<(), LedgerError> {
@@ -115,10 +126,13 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
         let mut count = 0;
         for line in text.lines() {
             let t = line.trim();
-            if t.is_empty() { continue; }
+            if t.is_empty() {
+                continue;
+            }
             count += 1;
             let v: Value = serde_json::from_str(t).map_err(|e| LedgerError::Corrupt {
-                line: count, msg: format!("invalid JSON: {}", e),
+                line: count,
+                msg: format!("invalid JSON: {}", e),
             })?;
             if let Some(h) = v.get("hash").and_then(|v| v.as_str()) {
                 prev = h.to_string();
@@ -127,7 +141,8 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
         e.insert("schema".into(), Value::Number(SCHEMA.into()));
         e.insert("prev_hash".into(), Value::String(prev));
         let observed = time::now_iso();
-        e.entry(String::from("observed_at")).or_insert(Value::String(observed.clone()));
+        e.entry(String::from("observed_at"))
+            .or_insert(Value::String(observed.clone()));
         e.insert("recorded_at".into(), Value::String(observed));
         if !e.contains_key("actor") {
             e.insert("actor".into(), Value::String("lucidota".into()));
@@ -140,14 +155,17 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
         // truncated and `pl repair` can amputate. Never two partial writes.
         let mut buf = line.into_bytes();
         buf.push(b'\n');
-        f.write_all(&buf).map_err(|e| LedgerError::Io(e.to_string()))?;
+        f.write_all(&buf)
+            .map_err(|e| LedgerError::Io(e.to_string()))?;
         f.flush().map_err(|e| LedgerError::Io(e.to_string()))?;
         // durability: fsync before reporting success
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             let r = libc_fsync(f.as_raw_fd());
-            if r != 0 { return Err(LedgerError::Io("fsync failed".into())); }
+            if r != 0 {
+                return Err(LedgerError::Io("fsync failed".into()));
+            }
         }
         Ok(())
     })();
@@ -156,9 +174,13 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
 }
 
 #[cfg(unix)]
-unsafe extern "C" { fn fsync(fd: i32) -> i32; }
+unsafe extern "C" {
+    fn fsync(fd: i32) -> i32;
+}
 #[cfg(unix)]
-fn libc_fsync(fd: i32) -> i32 { unsafe { fsync(fd) } }
+fn libc_fsync(fd: i32) -> i32 {
+    unsafe { fsync(fd) }
+}
 
 /// Result of an explicit tail repair.
 #[derive(Debug)]
@@ -173,7 +195,10 @@ pub struct RepairReport {
 
 fn sha_hex(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(b).iter().map(|x| format!("{:02x}", x)).collect()
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{:02x}", x))
+        .collect()
 }
 
 fn parse_line(line: &str) -> Result<Map<String, Value>, String> {
@@ -195,7 +220,6 @@ fn parse_line(line: &str) -> Result<Map<String, Value>, String> {
 /// appended describing exactly what was removed (line, byte count,
 /// sha256 of the removed bytes).
 pub fn repair() -> Result<RepairReport, LedgerError> {
-
     let path = ledger_path();
     let raw = fs::read(&path).map_err(|e| LedgerError::Io(e.to_string()))?;
     // Byte offset where each line starts.
@@ -216,7 +240,11 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
     let mut first_bad: Option<usize> = None; // 0-based
     let mut kept: Vec<Map<String, Value>> = Vec::new();
     for li in 0..n_lines {
-        let end = if li + 1 < starts.len() { starts[li + 1] } else { raw.len() };
+        let end = if li + 1 < starts.len() {
+            starts[li + 1]
+        } else {
+            raw.len()
+        };
         let mut s = starts[li];
         let mut e = end;
         if e > s && raw[e - 1] == b'\n' {
@@ -244,7 +272,8 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
     if bad + 1 != n_lines {
         return Err(LedgerError::Corrupt {
             line: bad + 1,
-            msg: "mid-file corruption: refusing automatic repair (manual intervention required)".into(),
+            msg: "mid-file corruption: refusing automatic repair (manual intervention required)"
+                .into(),
         });
     }
     // The kept prefix must itself chain-verify.
@@ -274,11 +303,15 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
     };
     // Truncate under an exclusive lock, then append the repair record
     // through the normal locked+fsync path.
-    let f = OpenOptions::new().read(true).write(true).open(&path)
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
         .map_err(|e| LedgerError::Io(e.to_string()))?;
     lock_exclusive(&f).map_err(|e| LedgerError::Io(format!("lock: {}", e)))?;
     let r = (|| -> Result<(), LedgerError> {
-        f.set_len(cut_at as u64).map_err(|e| LedgerError::Io(e.to_string()))?;
+        f.set_len(cut_at as u64)
+            .map_err(|e| LedgerError::Io(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -293,31 +326,59 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
     let mut m = Map::new();
     m.insert("kind".into(), Value::String("repair".into()));
     m.insert("reason".into(), Value::String(report.reason.clone()));
-    m.insert("truncated_at_line".into(), Value::Number((report.truncated_at_line as i64).into()));
-    m.insert("removed_bytes".into(), Value::Number((report.removed_bytes as i64).into()));
-    m.insert("removed_sha256".into(), Value::String(report.removed_sha256.clone()));
-    m.insert("kept_records".into(), Value::Number((report.kept_records as i64).into()));
+    m.insert(
+        "truncated_at_line".into(),
+        Value::Number((report.truncated_at_line as i64).into()),
+    );
+    m.insert(
+        "removed_bytes".into(),
+        Value::Number((report.removed_bytes as i64).into()),
+    );
+    m.insert(
+        "removed_sha256".into(),
+        Value::String(report.removed_sha256.clone()),
+    );
+    m.insert(
+        "kept_records".into(),
+        Value::Number((report.kept_records as i64).into()),
+    );
     append(m)?;
     Ok(report)
 }
 
 /// Verify chain integrity (I1, I2): prev_hash continuity + hash recomputation.
+#[tracing::instrument(name = "ledger.verify_chain", skip(entries), fields(count = entries.len()), err)]
 pub fn verify_chain(entries: &[Map<String, Value>]) -> Result<usize, LedgerError> {
     let mut prev = GENESIS.to_string();
     for (i, e) in entries.iter().enumerate() {
         let ln = i + 1;
-        let got_prev = e.get("prev_hash").and_then(|v| v.as_str()).ok_or_else(|| LedgerError::Chain {
-            line: ln, msg: "missing prev_hash".into(),
-        })?;
+        let got_prev =
+            e.get("prev_hash")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LedgerError::Chain {
+                    line: ln,
+                    msg: "missing prev_hash".into(),
+                })?;
         if got_prev != prev {
-            return Err(LedgerError::Chain { line: ln, msg: "prev_hash mismatch".into() });
+            return Err(LedgerError::Chain {
+                line: ln,
+                msg: "prev_hash mismatch".into(),
+            });
         }
         let mut no_hash = e.clone();
-        let h = no_hash.remove("hash").and_then(|v| v.as_str().map(|s| s.to_string()))
-            .ok_or_else(|| LedgerError::Chain { line: ln, msg: "missing hash".into() })?;
+        let h = no_hash
+            .remove("hash")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .ok_or_else(|| LedgerError::Chain {
+                line: ln,
+                msg: "missing hash".into(),
+            })?;
         let recomputed = canon::hash_record(&Value::Object(no_hash)).map_err(LedgerError::Io)?;
         if recomputed != h {
-            return Err(LedgerError::Chain { line: ln, msg: "hash mismatch".into() });
+            return Err(LedgerError::Chain {
+                line: ln,
+                msg: "hash mismatch".into(),
+            });
         }
         prev = h;
     }

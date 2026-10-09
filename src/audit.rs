@@ -29,9 +29,15 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn fail(&mut self, m: String) { self.failures.push(m); }
-    pub fn warn(&mut self, m: String) { self.warnings.push(m); }
-    pub fn ok(&self) -> bool { self.failures.is_empty() }
+    pub fn fail(&mut self, m: String) {
+        self.failures.push(m);
+    }
+    pub fn warn(&mut self, m: String) {
+        self.warnings.push(m);
+    }
+    pub fn ok(&self) -> bool {
+        self.failures.is_empty()
+    }
 }
 
 fn strf(e: &Map<String, Value>, k: &str) -> Option<String> {
@@ -76,7 +82,10 @@ pub fn semantics(entries: &[Map<String, Value>], rep: &mut Report) {
                 if kind == "assertion" || kind == "verification" {
                     let dim = strf(e, "state").unwrap_or_default();
                     if !model::DIMS.contains(&dim.as_str()) {
-                        rep.fail(format!("semantics: line {} invalid dimension {:?}", ln, dim));
+                        rep.fail(format!(
+                            "semantics: line {} invalid dimension {:?}",
+                            ln, dim
+                        ));
                     }
                     let cid = strf(e, "claim_id").unwrap_or_default();
                     let key = (cid.clone(), dim.clone());
@@ -130,16 +139,31 @@ pub fn evidence(entries: &[Map<String, Value>], rep: &mut Report) {
             match e.get("probe") {
                 Some(Value::Object(_)) => {}
                 Some(Value::String(s)) if !s.is_empty() => {
-                    rep.warn(format!("evidence: line {} proven probe is a raw string, prefer typed probe", ln));
+                    rep.warn(format!(
+                        "evidence: line {} proven probe is a raw string, prefer typed probe",
+                        ln
+                    ));
                 }
-                _ => rep.warn(format!("evidence: line {} proven assertion has no probe contract", ln)),
+                _ => rep.warn(format!(
+                    "evidence: line {} proven assertion has no probe contract",
+                    ln
+                )),
             }
             if strf(e, "target").is_none() {
-                rep.warn(format!("evidence: line {} proven assertion has no target", ln));
+                rep.warn(format!(
+                    "evidence: line {} proven assertion has no target",
+                    ln
+                ));
             }
         }
         if kind == "verification" {
-            for k in ["result", "exit_code", "duration_ms", "stdout_digest", "observed_at"] {
+            for k in [
+                "result",
+                "exit_code",
+                "duration_ms",
+                "stdout_digest",
+                "observed_at",
+            ] {
                 if !e.contains_key(k) {
                     rep.fail(format!("evidence: line {} verification missing {}", ln, k));
                 }
@@ -210,9 +234,18 @@ pub fn freshness(entries: &[Map<String, Value>], rep: &mut Report) {
             .map(|p| crate::canon::canonical_any(p).unwrap_or_default())
             .unwrap_or_default();
         let digest = strf(e, "stdout_digest").unwrap_or_default();
-        let dur = e.get("duration_ms").map(|v| v.to_string()).unwrap_or_default();
-        let xc = e.get("exit_code").map(|v| v.to_string()).unwrap_or_default();
-        let key = format!("{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", cid, dim, probe_canon, digest, dur, xc);
+        let dur = e
+            .get("duration_ms")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let xc = e
+            .get("exit_code")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            cid, dim, probe_canon, digest, dur, xc
+        );
         let run_id = strf(e, "run_id").unwrap_or_default();
         if let Some((prev_ln, prev_run)) = seen.get(&key) {
             if !run_id.is_empty() && !prev_run.is_empty() && run_id != *prev_run {
@@ -255,12 +288,18 @@ pub fn reprobe(entries: &[Map<String, Value>], rep: &mut Report) {
             Some(p) => match crate::probe::parse(p) {
                 Ok(d) => d,
                 Err(m) => {
-                    rep.fail(format!("reprobe: line {} probe contract invalid: {}", ln, m));
+                    rep.fail(format!(
+                        "reprobe: line {} probe contract invalid: {}",
+                        ln, m
+                    ));
                     continue;
                 }
             },
             None => {
-                rep.fail(format!("reprobe: line {} verification has no probe to re-execute", ln));
+                rep.fail(format!(
+                    "reprobe: line {} verification has no probe to re-execute",
+                    ln
+                ));
                 continue;
             }
         };

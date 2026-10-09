@@ -4,11 +4,88 @@
 //! 4 schema/evidence failure, 5 probe execution error.
 use pl::{audit, bundle, envelope, ledger, model, probe, projection, time};
 
+use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-fn kv(args: &[String]) -> BTreeMap<String, String> {
+/// Proof Ledger Protocol, PL-1. Evidence protocol, not a status tracker.
+/// Exit codes: 0 success/verified, 1 verification failed, 2 usage,
+/// 3 integrity failure, 4 schema/evidence failure, 5 probe execution error.
+#[derive(Parser)]
+#[command(name = "pl", version, about)]
+struct Cli {
+    /// machine-readable JSON output (status only)
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+/// Every subcommand takes trailing `k=v` pairs (or `--flags` for audit),
+/// exactly as the hand-rolled parser did — clap only replaces the dispatch,
+/// not the argument grammar.
+#[derive(Subcommand)]
+enum Command {
+    Claim {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Assert {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Verify {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Status {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    History {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Audit {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        flags: Vec<String>,
+    },
+    Export,
+    Inspect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Checkpoint,
+    Envelope {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Repair,
+    Bundle {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    Project {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+}
+
+/// JSON structured logs on stderr. stdout stays machine-clean for `--json`
+/// output and envelope dumps. Silent below warn unless RUST_LOG is set
+/// (spans are DEBUG by default); RUST_LOG=info|debug to observe.
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
+}
+
+fn kv_map(args: &[String]) -> BTreeMap<String, String> {
     args.iter()
         .filter_map(|a| a.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
         .collect()
@@ -21,10 +98,26 @@ fn load() -> Result<Vec<Map<String, Value>>, ExitCode> {
     })
 }
 
-/// Fresh run id per probe execution: 16 bytes from /dev/urandom, hex.
+/// Fresh run id per probe execution: 16 bytes of OS entropy, hex.
 /// Stamped on every verification record by `pl verify`. The audit's
 /// replay detector uses it to tell a genuine re-verification (two runs,
 /// two ids) from a copied record (one run, duplicated).
+/// OsRng failure panics — fail-closed, consistent with the crate's
+/// philosophy (the old code silently fell back to zeros on read failure).
+#[cfg(not(target_arch = "wasm32"))]
+fn run_id() -> String {
+    let mut b = [0u8; 16];
+    // rand 0.10: OsRng is now SysRng, behind the fallible TryRng trait.
+    // Entropy failure panics — fail-closed, consistent with the crate's
+    // philosophy (the old code silently fell back to zeros on failure).
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut b)
+        .expect("run_id: OS entropy failure");
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// wasm32: the WASM core never executes probes; keep the legacy
+/// /dev/urandom-or-zeros behavior (read always fails -> zeros).
+#[cfg(target_arch = "wasm32")]
 fn run_id() -> String {
     let b = std::fs::read("/dev/urandom").unwrap_or_else(|_| vec![0u8; 16]);
     let mut b = b;
@@ -76,8 +169,14 @@ fn cmd_claim(kv: &BTreeMap<String, String>) -> ExitCode {
     let mut m = Map::new();
     m.insert("kind".into(), json!("claim"));
     m.insert("id".into(), json!(id));
-    m.insert("subject".into(), json!(kv.get("subject").cloned().unwrap_or_default()));
-    m.insert("text".into(), json!(kv.get("text").cloned().unwrap_or_default()));
+    m.insert(
+        "subject".into(),
+        json!(kv.get("subject").cloned().unwrap_or_default()),
+    );
+    m.insert(
+        "text".into(),
+        json!(kv.get("text").cloned().unwrap_or_default()),
+    );
     if let Some(t) = kv.get("tags") {
         m.insert("tags".into(), json!(t));
     }
@@ -214,7 +313,10 @@ fn cmd_verify(kv: &BTreeMap<String, String>) -> ExitCode {
             }
         }
     } else {
-        eprintln!("no probe contract for {}:{} — assert with probe_kind= first", id, state);
+        eprintln!(
+            "no probe contract for {}:{} — assert with probe_kind= first",
+            id, state
+        );
         return ExitCode::from(4);
     };
     // 6: execute; 7: capture
@@ -265,7 +367,10 @@ fn cmd_verify(kv: &BTreeMap<String, String>) -> ExitCode {
             ExitCode::from(0)
         }
         _ => {
-            println!("{}:{} FAILED ({}, exit {})", id, state, outcome.result, outcome.exit_code);
+            println!(
+                "{}:{} FAILED ({}, exit {})",
+                id, state, outcome.result, outcome.exit_code
+            );
             ExitCode::from(1)
         }
     }
@@ -349,21 +454,39 @@ fn cmd_history(kv: &BTreeMap<String, String>) -> ExitCode {
             let kind = e.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
             let at = e.get("recorded_at").and_then(|v| v.as_str()).unwrap_or("?");
             let detail = match kind {
-                "claim" => e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                "claim" => e
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 "assertion" => format!(
                     "{} ASSERTED: {}",
                     e.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
-                    e.get("evidence").and_then(|v| v.as_str()).unwrap_or("")[..80.min(e.get("evidence").and_then(|v| v.as_str()).unwrap_or("").len())].to_string()
+                    e.get("evidence").and_then(|v| v.as_str()).unwrap_or("")[..80.min(
+                        e.get("evidence")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .len()
+                    )]
+                        .to_string()
                 ),
                 "verification" => format!(
                     "{} {} ({}ms)",
                     e.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
-                    e.get("result").and_then(|v| v.as_str()).unwrap_or("?").to_uppercase(),
+                    e.get("result")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_uppercase(),
                     e.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0)
                 ),
                 _ => kind.to_string(),
             };
-            println!("[{}] {} {}", at, kind, detail.chars().take(100).collect::<String>());
+            println!(
+                "[{}] {} {}",
+                at,
+                kind,
+                detail.chars().take(100).collect::<String>()
+            );
             let _ = i;
         }
     }
@@ -371,7 +494,11 @@ fn cmd_history(kv: &BTreeMap<String, String>) -> ExitCode {
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {
-    let mode = args.iter().find(|a| a.starts_with("--")).map(|s| s.as_str()).unwrap_or("--full");
+    let mode = args
+        .iter()
+        .find(|a| a.starts_with("--"))
+        .map(|s| s.as_str())
+        .unwrap_or("--full");
     let entries = match ledger::read_strict() {
         Ok(e) => e,
         Err(e) => {
@@ -425,7 +552,9 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             eprintln!("FAIL {}", f);
         }
         // integrity failures -> 3, semantic/evidence -> 4
-        if rep.failures.iter().any(|f| f.contains("integrity") || f.contains("AUDIT FAIL ledger") || f.contains("chain")) {
+        if rep.failures.iter().any(|f| {
+            f.contains("integrity") || f.contains("AUDIT FAIL ledger") || f.contains("chain")
+        }) {
             ExitCode::from(3)
         } else {
             ExitCode::from(4)
@@ -454,7 +583,10 @@ fn cmd_inspect(kv: &BTreeMap<String, String>) -> ExitCode {
             || e.get("claim_id").and_then(|v| v.as_str()) == Some(id.as_str());
         if mine {
             found = true;
-            println!("{}", serde_json::to_string_pretty(&Value::Object(e.clone())).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Value::Object(e.clone())).unwrap()
+            );
         }
     }
     if found {
@@ -474,13 +606,20 @@ fn cmd_checkpoint() -> ExitCode {
         eprintln!("{}", e);
         return ExitCode::from(3);
     }
-    let root = entries.last().and_then(|e| e.get("hash")).and_then(|v| v.as_str()).unwrap_or("GENESIS");
+    let root = entries
+        .last()
+        .and_then(|e| e.get("hash"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("GENESIS");
     let mut m = Map::new();
     m.insert("kind".into(), json!("checkpoint"));
     m.insert("root".into(), json!(root));
     m.insert("algorithm".into(), json!("sha256"));
     m.insert("signed".into(), json!(false));
-    m.insert("note".into(), json!("unsigned checkpoint; signed checkpoints pending phase 8"));
+    m.insert(
+        "note".into(),
+        json!("unsigned checkpoint; signed checkpoints pending phase 8"),
+    );
     match ledger::append(m) {
         Ok(()) => {
             println!("checkpoint root={} (unsigned)", &root[..16.min(root.len())]);
@@ -501,9 +640,15 @@ fn cmd_envelope(kv: &BTreeMap<String, String>) -> ExitCode {
             let claim_id = kv.get("claim_id").cloned().unwrap_or_default();
             let status = kv.get("status").cloned().unwrap_or_default();
             let payload_s = kv.get("payload").cloned().unwrap_or_default();
-            let prev = kv.get("prev").cloned().unwrap_or_else(|| envelope::GENESIS.to_string());
-            if actor.is_empty() || claim_id.is_empty() || status.is_empty() || payload_s.is_empty() {
-                eprintln!("envelope op=wrap requires actor= claim_id= status=claimed|established|authorized payload='<json>' [prev=]");
+            let prev = kv
+                .get("prev")
+                .cloned()
+                .unwrap_or_else(|| envelope::GENESIS.to_string());
+            if actor.is_empty() || claim_id.is_empty() || status.is_empty() || payload_s.is_empty()
+            {
+                eprintln!(
+                    "envelope op=wrap requires actor= claim_id= status=claimed|established|authorized payload='<json>' [prev=]"
+                );
                 return ExitCode::from(2);
             }
             let payload: Map<String, Value> = match serde_json::from_str(&payload_s) {
@@ -585,7 +730,9 @@ fn cmd_repair() -> ExitCode {
                 &r.head_hash[..16.min(r.head_hash.len())]
             );
             println!("reason: {}", r.reason);
-            println!("note: a 'repair' record was appended — the amputation is itself in the chain");
+            println!(
+                "note: a 'repair' record was appended — the amputation is itself in the chain"
+            );
             ExitCode::from(0)
         }
         Err(e) => {
@@ -612,13 +759,20 @@ fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
     match op.as_str() {
         "build" => {
             let dump = kv.get("dump_patches").cloned();
-            match projection::build(
+            // SPEC-GAP-PL-010: the build path is checkpointed — an existing
+            // projection is extended by tail-replay; a missing one is built
+            // from scratch. `projection::build` remains the explicit
+            // full-replay primitive for callers that want it.
+            let opts = projection::BuildOptions::default();
+            match projection::build_incremental(
                 std::path::Path::new(&ledger),
                 std::path::Path::new(&out),
                 &time::now_iso(),
                 dump.as_deref().map(std::path::Path::new),
+                &opts,
             ) {
-                Ok(doc) => {
+                Ok(rep) => {
+                    let doc = &rep.doc;
                     let n = doc
                         .get("_meta")
                         .and_then(|m| m.get("ledger_records"))
@@ -631,12 +785,31 @@ fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
                         .unwrap_or("");
                     // Python crashes on an empty ledger here (None[:12]);
                     // we print an empty tip instead — hardened, documented.
-                    println!(
-                        "built {}: {} records, tip {}",
-                        out,
-                        n,
-                        &tip[..tip.len().min(12)]
-                    );
+                    match rep.mode {
+                        projection::BuildMode::NoOp => {
+                            eprintln!(
+                                "projection: {}: current ({} records), nothing to do",
+                                out, n
+                            );
+                        }
+                        projection::BuildMode::Incremental => {
+                            println!(
+                                "built {}: {} records (+{}), tip {}",
+                                out,
+                                n,
+                                rep.applied,
+                                &tip[..tip.len().min(12)]
+                            );
+                        }
+                        _ => {
+                            println!(
+                                "built {}: {} records, tip {}",
+                                out,
+                                n,
+                                &tip[..tip.len().min(12)]
+                            );
+                        }
+                    }
                     ExitCode::from(0)
                 }
                 Err(e) => {
@@ -687,9 +860,13 @@ fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {
             match bundle::create(&entries, &id) {
                 Ok(b) => match std::fs::write(&out, serde_json::to_string_pretty(&b).unwrap()) {
                     Ok(()) => {
-                        println!("bundle {} -> {} ({} records, hash {})",
-                            id, out,
-                            b["record_count"], b["bundle_hash"].as_str().unwrap_or("?"));
+                        println!(
+                            "bundle {} -> {} ({} records, hash {})",
+                            id,
+                            out,
+                            b["record_count"],
+                            b["bundle_hash"].as_str().unwrap_or("?")
+                        );
                         ExitCode::from(0)
                     }
                     Err(e) => {
@@ -725,8 +902,10 @@ fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {
             };
             match bundle::verify_bundle(&v) {
                 Ok(vd) => {
-                    println!("bundle OK: claim {} ({} records) status {}",
-                        vd.claim_id, vd.record_count, vd.overall);
+                    println!(
+                        "bundle OK: claim {} ({} records) status {}",
+                        vd.claim_id, vd.record_count, vd.overall
+                    );
                     ExitCode::from(0)
                 }
                 Err(e) => {
@@ -743,35 +922,24 @@ fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        eprintln!("usage: pl claim|assert|verify|status|history|audit|export|inspect|checkpoint|envelope|repair|bundle [--json] k=v...");
-        return ExitCode::from(2);
-    }
-    let json_out = args.iter().any(|a| a == "--json");
-    let rest: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
-    // keep audit flags
-    let cmd = rest.get(0).map(|s| s.as_str()).unwrap_or("");
-    let kv = kv(&rest[1..]);
-    match cmd {
-        "claim" => cmd_claim(&kv),
-        "assert" => cmd_assert(&kv),
-        "verify" => cmd_verify(&kv),
-        "status" => cmd_status(&kv, json_out),
-        "history" => cmd_history(&kv),
-        "audit" => {
-            let flags: Vec<String> = args[1..].iter().filter(|a| a.starts_with("--") && *a != "--json").cloned().collect();
-            cmd_audit(&flags)
-        }
-        "export" => cmd_export(),
-        "inspect" => cmd_inspect(&kv),
-        "checkpoint" => cmd_checkpoint(),
-        "envelope" => cmd_envelope(&kv),
-        "repair" => cmd_repair(),
-        "bundle" => cmd_bundle(&kv),
-        _ => {
-            eprintln!("unknown command. try: claim assert verify status history audit export inspect checkpoint envelope repair bundle");
-            ExitCode::from(2)
-        }
+    init_tracing();
+    let cli = Cli::parse();
+    // clap owns the dispatch now: unknown subcommands and missing args
+    // exit 2 with usage on stderr, exactly like the hand-rolled parser.
+    // --help/--version are additive.
+    match &cli.cmd {
+        Command::Claim { kv } => cmd_claim(&kv_map(kv)),
+        Command::Assert { kv } => cmd_assert(&kv_map(kv)),
+        Command::Verify { kv } => cmd_verify(&kv_map(kv)),
+        Command::Status { kv } => cmd_status(&kv_map(kv), cli.json),
+        Command::History { kv } => cmd_history(&kv_map(kv)),
+        Command::Audit { flags } => cmd_audit(flags),
+        Command::Export => cmd_export(),
+        Command::Inspect { kv } => cmd_inspect(&kv_map(kv)),
+        Command::Checkpoint => cmd_checkpoint(),
+        Command::Envelope { kv } => cmd_envelope(&kv_map(kv)),
+        Command::Repair => cmd_repair(),
+        Command::Bundle { kv } => cmd_bundle(&kv_map(kv)),
+        Command::Project { kv } => cmd_project(&kv_map(kv)),
     }
 }

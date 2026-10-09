@@ -73,7 +73,10 @@ pub fn fold(entries: &[Map<String, Value>]) -> Result<BTreeMap<String, Claim>, S
                 let text = str_field(e, "text", ln)?;
                 if let Some(c) = claims.get(&id) {
                     if c.text != text {
-                        return Err(format!("line {}: claim {} text changed (immutable); open a new claim", ln, id));
+                        return Err(format!(
+                            "line {}: claim {} text changed (immutable); open a new claim",
+                            ln, id
+                        ));
                     }
                     return Err(format!(
                         "line {}: duplicate claim identity {:?} — claim records are append-once; a repeat is a replay or foreign insert",
@@ -84,13 +87,20 @@ pub fn fold(entries: &[Map<String, Value>]) -> Result<BTreeMap<String, Claim>, S
                 for d in DIMS {
                     dims.insert(d.to_string(), DimState::Unknown);
                 }
-                claims.insert(id.clone(), Claim {
-                    id: id.clone(),
-                    subject: e.get("subject").and_then(|v| v.as_str()).unwrap_or("").into(),
-                    text,
-                    dims,
-                    last_verification: BTreeMap::new(),
-                });
+                claims.insert(
+                    id.clone(),
+                    Claim {
+                        id: id.clone(),
+                        subject: e
+                            .get("subject")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        text,
+                        dims,
+                        last_verification: BTreeMap::new(),
+                    },
+                );
             }
             "assertion" => {
                 let cid = str_field(e, "claim_id", ln)?;
@@ -144,6 +154,8 @@ pub fn fold(entries: &[Map<String, Value>]) -> Result<BTreeMap<String, Claim>, S
 }
 
 fn str_field(e: &Map<String, Value>, k: &str, ln: usize) -> Result<String, String> {
-    e.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
+    e.get(k)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
         .ok_or_else(|| format!("line {}: missing required field {:?}", ln, k))
 }
