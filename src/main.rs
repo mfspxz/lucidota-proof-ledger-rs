@@ -2,7 +2,7 @@
 //! Evidence protocol, not a status tracker. Exit codes:
 //! 0 success/verified, 1 verification failed, 2 usage, 3 integrity failure,
 //! 4 schema/evidence failure, 5 probe execution error.
-use pl::{audit, bundle, envelope, ledger, model, probe, time};
+use pl::{audit, bundle, envelope, ledger, model, probe, projection, time};
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -593,6 +593,81 @@ fn cmd_repair() -> ExitCode {
             ExitCode::from(3)
         }
     }
+}
+
+/// `pl project` — RFC 6902 operational state projection (Rust port of
+/// projection.py). Host-only: on wasm32 the projection module's honest-fail
+/// stub runs instead (filesystem + flock(2) don't exist there).
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
+    let op = kv.get("op").cloned().unwrap_or_default();
+    let ledger = kv
+        .get("ledger")
+        .cloned()
+        .unwrap_or_else(|| "ledger.jsonl".to_string());
+    let out = kv
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "projection.json".to_string());
+    match op.as_str() {
+        "build" => {
+            let dump = kv.get("dump_patches").cloned();
+            match projection::build(
+                std::path::Path::new(&ledger),
+                std::path::Path::new(&out),
+                &time::now_iso(),
+                dump.as_deref().map(std::path::Path::new),
+            ) {
+                Ok(doc) => {
+                    let n = doc
+                        .get("_meta")
+                        .and_then(|m| m.get("ledger_records"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let tip = doc
+                        .get("_meta")
+                        .and_then(|m| m.get("ledger_hash"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    // Python crashes on an empty ledger here (None[:12]);
+                    // we print an empty tip instead — hardened, documented.
+                    println!(
+                        "built {}: {} records, tip {}",
+                        out,
+                        n,
+                        &tip[..tip.len().min(12)]
+                    );
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    ExitCode::from(e.exit_code())
+                }
+            }
+        }
+        "check" => {
+            match projection::check(std::path::Path::new(&ledger), std::path::Path::new(&out)) {
+                Ok(outcome) => {
+                    println!("{}", serde_json::to_string_pretty(&outcome.report).unwrap());
+                    ExitCode::from(outcome.status.exit_code())
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    ExitCode::from(e.exit_code())
+                }
+            }
+        }
+        _ => {
+            eprintln!("project op=build|check [ledger=PATH] [out=PATH] [dump_patches=PATH]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cmd_project(_kv: &BTreeMap<String, String>) -> ExitCode {
+    eprintln!("{}", projection::unavailable_message());
+    ExitCode::from(2)
 }
 
 fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {

@@ -6,4 +6,5 @@ pub mod envelope;
 pub mod ledger;
 pub mod model;
 pub mod probe;
+pub mod projection;
 pub mod time;
