@@ -17,11 +17,37 @@ fn pl_bin() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_pl")).to_path_buf()
 }
 
-fn tmpdir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pl-incr-test-{}-{}", tag, std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// RAII temp-dir guard: removes the dir on drop — on success AND on panic
+/// (Drop runs during unwinding), so `pl-incr-test-*` dirs can no longer
+/// leak and fill /tmp. Replaces the old bare-PathBuf tmpdir() that leaked.
+struct TmpDir {
+    path: PathBuf,
+}
+
+impl TmpDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("pl-incr-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        TmpDir { path }
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TmpDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn tmpdir(tag: &str) -> TmpDir {
+    TmpDir::new(tag)
 }
 
 /// Deterministic synthetic records: `n_claims` claims, each followed by
