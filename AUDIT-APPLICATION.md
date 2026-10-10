@@ -54,9 +54,9 @@ what is specific to the Rust crate.
   single run only, not a flake disproof).
 
 ## Commits
-- (this pass) proof-ledger: R-7 fix + both AUDIT-APPLICATION.md
-  files — single commit at repo root (rs/ has no separate git repo),
-  hash on commit.
+- d62267f — R-7 fix + this file (this pass; rs/ is its own repo;
+  committed at rs root, proof-ledger root commit 016150e covers only
+  the parent-level AUDIT-APPLICATION.md).
 
 ## Wont-fix list
 - (none)
