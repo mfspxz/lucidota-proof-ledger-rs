@@ -232,7 +232,15 @@ fn t009_2_real_ledger_differential() {
         let py_doc: Value = serde_json::from_str(&std::fs::read_to_string(&py_c).unwrap()).unwrap();
         let rs_doc: Value = serde_json::from_str(&std::fs::read_to_string(&rs_c).unwrap()).unwrap();
         assert_value_equal(&py_doc, &rs_doc, "campaign ledger stress");
-        assert_eq!(rs_doc["claims"].as_object().unwrap().len(), 0);
+        // RIGOR R-7 (2026-10-10): the old `assert_eq!(claims.len(), 0)`
+        // pinned a magic count against a LIVE external ledger
+        // (~/ledger/ledger-0001.jsonl, which other lanes append claims
+        // to). It was change-detection masquerading as a property and
+        // went stale the moment the ledger gained claims. The
+        // py-vs-rs differential above is the load-bearing check; the
+        // count assertion is deleted, not updated, so no future edit
+        // can "fix" it by re-pinning whatever the ledger happens to
+        // hold.
     } else {
         eprintln!("SKIP campaign-ledger stress: ~/ledger/ledger-0001.jsonl absent");
     }
