@@ -8,3 +8,8 @@ pub mod model;
 pub mod probe;
 pub mod projection;
 pub mod time;
+// The organelle surface is host-only: the WASM governor core (seal/verify
+// envelopes) never registers on a host, and organelle-host is not
+// wasm-safe to link there.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod organelle;

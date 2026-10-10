@@ -34,6 +34,10 @@ ulid = { version = "3.0.0", default-features = false }
 rand = "0.10"
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 fs2 = "0.4.3"
+# organelle migration (Tier A): the native Organelle trait surface lives in
+# the host-only module; the WASM governor core must not link organelle-host.
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
