@@ -124,7 +124,13 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0F) as usize] as char);
+    }
+    out
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
@@ -226,6 +232,12 @@ pub fn has_visible_identity(s: &str) -> bool {
         .any(|c| !c.is_whitespace() && !('\u{1C}'..='\u{1F}').contains(&c) && !is_format_char(c))
 }
 
+/// prev_hash must be GENESIS or a 64-hex-char seal. Fail closed at mint:
+/// a malformed prev_hash would create a permanently unlinkable chain member.
+fn valid_prev_hash(s: &str) -> bool {
+    s == GENESIS || (s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Key-injectable wrap (hermetic tests; production passes the file key).
 pub fn wrap_with(
     key: &[u8],
@@ -249,6 +261,9 @@ pub fn wrap_with(
             "envelope: status must be one of {:?}, got {:?}",
             STATUSES, status
         ));
+    }
+    if !valid_prev_hash(prev_hash) {
+        return Err("envelope: prev_hash must be GENESIS or a 64-hex-char seal".into());
     }
     let payload_hash = canon::hash_record(&Value::Object(payload.clone()))?;
     let mut env = Map::new();
@@ -284,6 +299,10 @@ pub fn verify_with(key: &[u8], env: &Map<String, Value>) -> Result<(), String> {
         env.get(k)
             .ok_or_else(|| format!("envelope: missing field {:?}", k))
     };
+    let get_str = |k: &str| {
+        get(k)?.as_str()
+            .ok_or_else(|| format!("envelope: field {:?} must be a string", k))
+    };
     if get("env")?.as_str() != Some(ENV_VERSION) {
         return Err(format!(
             "envelope: unsupported env version {:?}",
@@ -295,6 +314,26 @@ pub fn verify_with(key: &[u8], env: &Map<String, Value>) -> Result<(), String> {
         .ok_or("envelope: status must be a string")?;
     if !STATUSES.contains(&status) {
         return Err(format!("envelope: bad status {:?}", status));
+    }
+    // All documented envelope fields are required. Presence is checked
+    // before authenticity so malformed envelopes fail fast with a clear
+    // reason, not a misleading sig error.
+    // NOTE: `ts` is an opaque string at this layer (SPEC-TRACE-008 /
+    // PL-REQ-020) — it must be present, but its format is not validated
+    // here; the freshness layer owns timestamp semantics.
+    let ts = get_str("ts")?;
+    let _ = ts;
+    let actor = get_str("actor")?;
+    let claim_id = get_str("claim_id")?;
+    let _prev_hash = get_str("prev_hash")?;
+    // Identity gate (defense in depth): wrap_with rejects invisible-only
+    // identities at mint; verify rejects them too, so envelopes from a
+    // non-gated minter (or a buggy authority) fail closed here as well.
+    if !has_visible_identity(actor) {
+        return Err("envelope: actor without visible identity — rejected".into());
+    }
+    if !has_visible_identity(claim_id) {
+        return Err("envelope: claim_id without visible identity — rejected".into());
     }
     // AUTHENTICITY FIRST: no valid authority sig, no trust — before we
     // even look at the payload binding.
@@ -575,5 +614,82 @@ mod tests {
         // attacker presents it as authority-sealed: chain links, sig is foreign
         let _ = &mut evil;
         assert!(verify_chain_with(&TEST_KEY, &[e1, evil]).is_err());
+    }
+
+    #[test]
+    fn missing_required_fields_rejected() {
+        // The module docs say ts/actor/claim_id/prev_hash are all required;
+        // verify must enforce presence, not just sig/payload/seal.
+        for field in ["ts", "actor", "claim_id", "prev_hash"] {
+            let mut e = wrapped();
+            e.remove(field);
+            // re-seal so only the missing field trips (seal is unkeyed)
+            let seal = canon::hash_record(&Value::Object({
+                let mut m = e.clone();
+                m.remove("seal");
+                m
+            }))
+            .unwrap();
+            e.insert("seal".into(), json!(seal));
+            // re-sign too: otherwise the sig check fires first and the
+            // test wouldn't prove the presence check exists.
+            let sig = sign_bytes(&TEST_KEY, &sig_input(&e).unwrap());
+            e.insert("sig".into(), json!(sig));
+            let seal2 = canon::hash_record(&Value::Object({
+                let mut m = e.clone();
+                m.remove("seal");
+                m
+            }))
+            .unwrap();
+            e.insert("seal".into(), json!(seal2));
+            let err = verify_with(&TEST_KEY, &e).unwrap_err();
+            assert!(
+                err.contains("missing field"),
+                "field {:?}: unexpected error: {}",
+                field,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn invisible_actor_rejected_at_verify() {
+        // Defense in depth: wrap_with gates at mint, but verify must also
+        // reject an invisible-only actor from a non-gated minter, even
+        // with a valid authority sig.
+        let mut e = wrapped();
+        e.insert("actor".into(), json!("   \u{200B}"));
+        let sig = sign_bytes(&TEST_KEY, &sig_input(&e).unwrap());
+        e.insert("sig".into(), json!(sig));
+        let seal = canon::hash_record(&Value::Object({
+            let mut m = e.clone();
+            m.remove("seal");
+            m
+        }))
+        .unwrap();
+        e.insert("seal".into(), json!(seal));
+        let err = verify_with(&TEST_KEY, &e).unwrap_err();
+        assert!(
+            err.contains("visible identity"),
+            "unexpected: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn malformed_prev_hash_rejected_at_wrap() {
+        for bad in ["", "not-a-hash", "GENESI", "genesis", &"00".repeat(63), &"zz".repeat(32)] {
+            assert!(
+                wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), bad, "t").is_err(),
+                "prev_hash {bad:?} must be rejected at mint"
+            );
+        }
+        // GENESIS and real seals pass the format gate.
+        let s1 = wrapped()["seal"].as_str().unwrap().to_string();
+        assert!(wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), GENESIS, "t").is_ok());
+        assert!(wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), &s1, "t").is_ok());
+        assert!(valid_prev_hash(GENESIS));
+        assert!(valid_prev_hash(&s1));
+        assert!(!valid_prev_hash(""));
     }
 }

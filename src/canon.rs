@@ -66,11 +66,15 @@ fn canonical_value(v: &Value) -> Result<Value, String> {
 /// sha256 hex of the canonical bytes.
 pub fn hash_record(v: &Value) -> Result<String, String> {
     use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let c = canonical(v)?;
-    Ok(Sha256::digest(c.as_bytes())
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect())
+    let digest = Sha256::digest(c.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &byte in digest.iter() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0F) as usize] as char);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

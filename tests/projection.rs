@@ -470,12 +470,17 @@ fn t009_5_error_paths() {
     let err = projection::read_ledger(&bad2).unwrap_err();
     assert!(err.to_string().contains("top-level must be an object"));
 
-    // claim without id -> schema error (exit 4)
+    // claim without id -> per-record isolation (parity with projection.py's
+    // proven fix: one malformed record must not kill the replay). The build
+    // SUCCEEDS; the bad record is skipped and reported in `_meta.errors`.
     let bad3 = d.join("bad3.jsonl");
     std::fs::write(&bad3, "{\"kind\":\"claim\"}\n").unwrap();
-    let err = projection::build(&bad3, &out, "t", None).unwrap_err();
-    assert_eq!(err.exit_code(), 4);
-    assert!(!out.exists());
+    let doc = projection::build(&bad3, &out, "t", None).unwrap();
+    let errs = doc["_meta"]["errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "malformed record reported");
+    assert_eq!(errs[0]["record"], json!(0));
+    assert_eq!(doc["claims"].as_object().unwrap().len(), 0);
+    assert!(out.exists(), "projection still written");
 
     // dump_patches writes one JSON object per record
     let lp = write_ledger(&d, "ledger.jsonl", &fixture_records());

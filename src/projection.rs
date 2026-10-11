@@ -404,10 +404,54 @@ pub fn derive_ops(
     if kind == "claim" {
         let cid = str_field(rec, "id")
             .ok_or_else(|| Error::schema(format!("record {}: claim missing id", idx)))?;
-        ops.push(PatchOp::Add {
-            path: format!("/claims/{}", escape_pointer(cid)),
-            value: Value::Object(claim_view(rec)),
-        });
+        let base = format!("/claims/{}", escape_pointer(cid));
+        match resolve(doc, &base) {
+            // Late claim after orphan assertions: a stub view already exists.
+            // Merge instead of clobbering — preserve accumulated evidence
+            // (parity with projection.py: assertions, verifications,
+            // probe_targets, last_evidence, last_verification; the stub's
+            // first_observed_at wins when truthy).
+            Ok(Value::Object(existing)) => {
+                let mut merged = claim_view(rec);
+                for k in [
+                    "assertions",
+                    "verifications",
+                    "probe_targets",
+                    "last_evidence",
+                    "last_verification",
+                ] {
+                    if let Some(v) = existing.get(k) {
+                        merged.insert(k.into(), v.clone());
+                    }
+                }
+                if truthy(existing.get("first_observed_at")) {
+                    merged.insert(
+                        "first_observed_at".into(),
+                        existing
+                            .get("first_observed_at")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                ops.push(PatchOp::Replace {
+                    path: base,
+                    value: Value::Object(merged),
+                });
+            }
+            Err(_) => {
+                // No view yet: plain add (mirrors Python's KeyError catch).
+                ops.push(PatchOp::Add {
+                    path: base,
+                    value: Value::Object(claim_view(rec)),
+                });
+            }
+            Ok(other) => {
+                return Err(Error::schema(format!(
+                    "record {}: claim view at {:?} is not an object: {}",
+                    idx, base, other
+                )));
+            }
+        }
         return Ok(ops);
     }
     if kind == "assertion" || kind == "verification" {
@@ -534,15 +578,34 @@ pub fn read_ledger(path: &Path) -> Result<Vec<Map<String, Value>>, Error> {
 /// Fold records into a state doc via derived RFC 6902 ops.
 /// Returns (doc, patch_log) where patch_log[i] is the op list derived
 /// from records[i].
+///
+/// Per-record isolation (parity with projection.py): one malformed record
+/// must not kill the whole replay. A record whose ops fail to derive (or
+/// fail to apply — unreachable for known failure modes, since derive
+/// fails before any apply) is skipped, logs an empty op list, and is
+/// reported in `_meta.errors`. The ledger stays authoritative; the
+/// projection is the lossy live-query layer.
 pub fn replay(
     records: &[Map<String, Value>],
     built_at: &str,
 ) -> Result<(Value, Vec<Vec<PatchOp>>), Error> {
     let mut doc = fresh_doc();
     let mut patch_log: Vec<Vec<PatchOp>> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
     for (i, rec) in records.iter().enumerate() {
-        let ops = derive_ops(rec, &doc, i)?;
-        apply_patch(&mut doc, &ops)?;
+        let ops = match derive_ops(rec, &doc, i) {
+            Ok(ops) => match apply_patch(&mut doc, &ops) {
+                Ok(()) => ops,
+                Err(e) => {
+                    errors.push(isolation_error(i, rec, &e));
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                errors.push(isolation_error(i, rec, &e));
+                Vec::new()
+            }
+        };
         patch_log.push(ops);
     }
     let tip = records
@@ -555,11 +618,29 @@ pub fn replay(
         "ledger_records": records.len(),
         "built_at": built_at,
         "builder": BUILDER,
+        "errors": errors,
     });
     doc.as_object_mut()
         .expect("fresh_doc is an object")
         .insert("_meta".into(), meta);
     Ok((doc, patch_log))
+}
+
+/// One `_meta.errors` entry: the record index, the best id we have
+/// (`id`, falling back to `claim_id` — mirrors projection.py's
+/// `rec.get("id") or rec.get("claim_id")`), and the failure.
+fn isolation_error(idx: usize, rec: &Map<String, Value>, e: &Error) -> Value {
+    let id = rec
+        .get("id")
+        .filter(|v| truthy(Some(*v)))
+        .or_else(|| rec.get("claim_id").filter(|v| truthy(Some(*v))))
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({
+        "record": idx,
+        "id": id,
+        "error": e.to_string(),
+    })
 }
 
 /// File locking: real on host, no-op on wasm32 (projection never runs there —
@@ -938,14 +1019,29 @@ pub fn build_incremental(
         });
     }
 
-    // Replay the tail through the identical derive/apply path.
+    // Replay the tail through the identical derive/apply path. Per-record
+    // isolation (parity with replay()/projection.py): a malformed tail
+    // record is skipped and reported in `_meta.errors`, never a hard
+    // error — the projection is the lossy live-query layer.
     let mut tail_log: Vec<Vec<PatchOp>> = Vec::new();
     let mut tip: Option<String> = None;
+    let mut tail_errors: Vec<Value> = Vec::new();
     for (k, (lno, text)) in lines.iter().enumerate().skip(n_usize) {
         let rec = parse_record_line(ledger, *lno, text)?;
         tip = record_hash(&rec);
-        let ops = derive_ops(&rec, &doc, k)?;
-        apply_patch(&mut doc, &ops)?;
+        let ops = match derive_ops(&rec, &doc, k) {
+            Ok(ops) => match apply_patch(&mut doc, &ops) {
+                Ok(()) => ops,
+                Err(e) => {
+                    tail_errors.push(isolation_error(k, &rec, &e));
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                tail_errors.push(isolation_error(k, &rec, &e));
+                Vec::new()
+            }
+        };
         tail_log.push(ops);
     }
     let applied = tail_log.len();
@@ -963,6 +1059,14 @@ pub fn build_incremental(
         );
         meta.insert("ledger_records".into(), json!(total as u64));
         meta.insert("built_at".into(), json!(built_at));
+        // Extend `_meta.errors` with tail failures (checkpoint may predate
+        // the errors field — older full builds lacked it).
+        let errs = meta
+            .entry("errors")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = errs.as_array_mut() {
+            arr.extend(tail_errors);
+        }
         // `builder` deliberately unchanged per the work order §1.1: the
         // checkpoint was authored by that builder; the tail-replay only
         // extends it. (Differential tests normalize builder/built_at.)
@@ -1245,6 +1349,66 @@ mod tests {
             .unwrap()
             .starts_with("pl project v"));
         assert_eq!(doc["schema"], json!(1));
+        // Per-record isolation contract: `_meta.errors` is always present,
+        // empty on clean input (differential parity with projection.py).
+        assert_eq!(doc["_meta"]["errors"], json!([]));
+    }
+
+    // Per-record isolation (parity with projection.py): a malformed record
+    // is skipped, logs an empty op list, and is reported in `_meta.errors`;
+    // the replay continues with the good records.
+    #[test]
+    fn replay_isolates_malformed_records() {
+        let records = vec![
+            rec(&[("kind", json!("claim")), ("hash", json!("h0"))]), // no id
+            rec(&[
+                ("kind", json!("claim")),
+                ("id", json!("c1")),
+                ("hash", json!("h1")),
+            ]),
+        ];
+        let (doc, log) = replay(&records, "2026-10-09T00:00:00Z").unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].is_empty(), "malformed record logs no ops");
+        assert!(!log[1].is_empty());
+        assert_eq!(doc["claims"]["c1"]["id"], json!("c1"));
+        let errs = doc["_meta"]["errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["record"], json!(0));
+        assert_eq!(errs[0]["id"], json!(null));
+        assert!(errs[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("claim missing id"));
+    }
+
+    // Late-claim merge (parity with projection.py): a claim arriving after
+    // orphan assertions had built a stub must merge, not clobber.
+    #[test]
+    fn replay_late_claim_preserves_stub_evidence() {
+        let records = vec![
+            rec(&[
+                ("kind", json!("assertion")),
+                ("claim_id", json!("ghost")),
+                ("state", json!("implemented")),
+                ("evidence", json!("eg")),
+                ("observed_at", json!("2026-10-08T22:00:04Z")),
+            ]),
+            rec(&[
+                ("kind", json!("claim")),
+                ("id", json!("ghost")),
+                ("subject", json!("s")),
+                ("observed_at", json!("2026-10-08T22:00:05Z")),
+            ]),
+        ];
+        let (doc, _) = replay(&records, "2026-10-09T00:00:00Z").unwrap();
+        let ghost = &doc["claims"]["ghost"];
+        assert_eq!(ghost["stub"], json!(false), "late claim clears the stub");
+        assert_eq!(ghost["assertions"], json!(1), "stub evidence preserved");
+        assert_eq!(ghost["last_evidence"], json!("eg"));
+        assert_eq!(ghost["subject"], json!("s"), "claim fields merged in");
+        assert_eq!(ghost["state"], json!("claimed"));
+        assert_eq!(doc["_meta"]["errors"], json!([]));
     }
 
     // AC-6: the wasm32 honest-fail path exists and names the missing
