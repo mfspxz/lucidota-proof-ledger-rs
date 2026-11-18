@@ -2,7 +2,7 @@
 //! Evidence protocol, not a status tracker. Exit codes:
 //! 0 success/verified, 1 verification failed, 2 usage, 3 integrity failure,
 //! 4 schema/evidence failure, 5 probe execution error.
-use pl::{audit, bundle, envelope, ledger, model, probe, projection, time};
+use pl::{audit, bundle, envelope, ledger, model, probe, projection, time, wsign};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -67,6 +67,11 @@ enum Command {
         kv: Vec<String>,
     },
     Project {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        kv: Vec<String>,
+    },
+    /// Mandatory Ed25519 work-signing: wsign op=keygen|sign|verify ...
+    Wsign {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         kv: Vec<String>,
     },
@@ -949,6 +954,78 @@ fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {
     }
 }
 
+/// `pl wsign` — mandatory Ed25519 work-signing (2026-10-12 standing order).
+/// op=keygen | sign file= [desc=] | verify file= [sig=] [pubkey=]
+fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
+    let op = kv.get("op").cloned().unwrap_or_default();
+    match op.as_str() {
+        "keygen" => match wsign::keygen() {
+            Ok(kid) => {
+                println!(
+                    "wsign keygen OK: key_id={} key={} pubkey={}",
+                    kid,
+                    wsign::key_path().display(),
+                    wsign::pubkey_path().display()
+                );
+                ExitCode::from(0)
+            }
+            Err(e) => {
+                eprintln!("wsign keygen: {}", e);
+                ExitCode::from(3)
+            }
+        },
+        "sign" => {
+            let file = kv.get("file").cloned().unwrap_or_default();
+            let desc = kv.get("desc").cloned().unwrap_or_default();
+            if file.is_empty() {
+                eprintln!("wsign op=sign requires file= [desc=]");
+                return ExitCode::from(2);
+            }
+            match wsign::sign_file(&file, &desc) {
+                Ok(r) => {
+                    println!(
+                        "wsign sign OK: {} key_id={} sha256={}... manifest={}",
+                        file,
+                        r.key_id,
+                        &r.sha256[..16.min(r.sha256.len())],
+                        wsign::manifest_path().display()
+                    );
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("wsign sign: {}", e);
+                    ExitCode::from(3)
+                }
+            }
+        }
+        "verify" => {
+            let file = kv.get("file").cloned().unwrap_or_default();
+            if file.is_empty() {
+                eprintln!("wsign op=verify requires file= [sig=] [pubkey=]");
+                return ExitCode::from(2);
+            }
+            match wsign::verify_file(
+                &file,
+                kv.get("sig").map(|s| s.as_str()),
+                kv.get("pubkey").map(|s| s.as_str()),
+            ) {
+                Ok(()) => {
+                    println!("wsign verify OK: {}", file);
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("wsign verify: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("wsign op=keygen|sign|verify");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
@@ -969,5 +1046,6 @@ fn main() -> ExitCode {
         Command::Repair => cmd_repair(),
         Command::Bundle { kv } => cmd_bundle(&kv_map(kv)),
         Command::Project { kv } => cmd_project(&kv_map(kv)),
+        Command::Wsign { kv } => cmd_wsign(&kv_map(kv)),
     }
 }
