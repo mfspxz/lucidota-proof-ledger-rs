@@ -80,6 +80,9 @@ pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
     Ok(out)
 }
 
+// Hash-chain helper: last entry's hash (GENESIS when empty). No caller
+// yet; kept for the chain logic, not deleted.
+#[allow(dead_code)]
 fn tail_hash(entries: &[Map<String, Value>]) -> String {
     entries
         .last()

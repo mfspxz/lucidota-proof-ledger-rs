@@ -823,7 +823,7 @@ mod tests {
         let host = Host::new();
         host.register(organelle()).expect("registration must succeed");
         let ctx = CallContext::new("organelle-test", vec!["pl.write".to_string(), "pl.probe".to_string()]);
-        let call = |op: &str, input: Value| host.call(&ctx, "pl", op, input).expect(op);
+        let call = |op: &str, input: Value| host.call(&ctx, "pl", op, input).expect(op).output;
 
         // claim -> assert with a deterministic File-probe contract
         let r = call("claim", json!({"id": "ORG-1", "subject": "organelle", "text": "pl is an organelle"}));
