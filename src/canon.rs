@@ -1,21 +1,39 @@
 //! PL Canonical JSON v1.
 //! - UTF-8
-//! - object keys sorted (serde_json::Map is BTreeMap-backed: sorted by default)
+//! - object keys sorted — EXPLICITLY, by the code below. serde_json::Map
+//!   is BTreeMap-backed (sorted iteration) only while the `preserve_order`
+//!   feature is OFF in the consumer's build graph; with it on, Map is
+//!   IndexMap-backed and iterates in insertion order. Canonicalization
+//!   must not depend on which features a consumer enables: the Exchange
+//!   worker build enables preserve_order (via exchange-core), and the
+//!   previous iteration-order rebuild made every externally minted
+//!   envelope fail sig verification there (2026-11-22 wasm defect).
 //! - no insignificant whitespace (compact separators)
 //! - integers only for numbers in our schema (no float formatting ambiguity)
 //! - no duplicate keys (parser rejects)
 //! - schema version always present
 //!
-//! canonical(v) := serde_json::to_string over BTreeMap-ordered values.
+//! canonical(v) := serde_json::to_string over explicitly key-sorted values.
 //! Any record hashed by PL is hashed over this exact byte string.
+//! Key order is Rust `str` order = UTF-8 byte order, matching the Python
+//! (sort_keys) and JS (UTF-8 comparator) reference canonicalizers.
 use serde_json::{Map, Value};
 
+/// Object entries in canonical (sorted-key) order, independent of the
+/// backing store of `m`.
+fn sorted_entries(m: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut entries: Vec<(&String, &Value)> = m.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+}
+
 pub fn canonical(v: &Value) -> Result<String, String> {
-    // Ensure top-level is an object with sorted keys by rebuilding through Map.
+    // Rebuild the top-level object inserting keys in sorted order, so the
+    // serialized bytes are sorted regardless of Map's backing store.
     match v {
         Value::Object(m) => {
             let mut sorted: Map<String, Value> = Map::new();
-            for (k, val) in m {
+            for (k, val) in sorted_entries(m) {
                 sorted.insert(k.clone(), canonical_value(val)?);
             }
             serde_json::to_string(&Value::Object(sorted)).map_err(|e| e.to_string())
@@ -35,7 +53,7 @@ fn canonical_value(v: &Value) -> Result<Value, String> {
     match v {
         Value::Object(m) => {
             let mut sorted = Map::new();
-            for (k, val) in m {
+            for (k, val) in sorted_entries(m) {
                 sorted.insert(k.clone(), canonical_value(val)?);
             }
             Ok(Value::Object(sorted))
