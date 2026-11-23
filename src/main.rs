@@ -2,7 +2,9 @@
 //! Evidence protocol, not a status tracker. Exit codes:
 //! 0 success/verified, 1 verification failed, 2 usage, 3 integrity failure,
 //! 4 schema/evidence failure, 5 probe execution error.
-use pl::{audit, bundle, envelope, ledger, model, probe, projection, time, wsign};
+use pl::{audit, bundle, envelope, ledger, model, probe, projection, time};
+#[cfg(not(target_arch = "wasm32"))]
+use pl::wsign;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -956,6 +958,9 @@ fn cmd_bundle(kv: &BTreeMap<String, String>) -> ExitCode {
 
 /// `pl wsign` — mandatory Ed25519 work-signing (2026-10-12 standing order).
 /// op=keygen | sign file= [desc=] | verify file= [sig=] [pubkey=]
+/// Host-only: work-signing reads private key material and files from the
+/// local filesystem, neither of which exists in the WASM governor core.
+#[cfg(not(target_arch = "wasm32"))]
 fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
     let op = kv.get("op").cloned().unwrap_or_default();
     match op.as_str() {
@@ -1024,6 +1029,17 @@ fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// wasm32 stub for the host-only work-signing command. Keep the command
+/// visible in the CLI, but fail as a usage error and state the boundary
+/// plainly rather than pretending a signature operation ran in the core.
+#[cfg(target_arch = "wasm32")]
+fn cmd_wsign(_kv: &BTreeMap<String, String>) -> ExitCode {
+    eprintln!(
+        "wsign is unavailable in the WASM core: Ed25519 work-signing is host-only (local key and file access required)"
+    );
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
