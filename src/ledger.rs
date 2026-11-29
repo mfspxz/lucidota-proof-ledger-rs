@@ -133,11 +133,14 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
                 continue;
             }
             count += 1;
-            let v: Value = serde_json::from_str(t).map_err(|e| LedgerError::Corrupt {
+            // The pre-scan enforces the SAME invariant as the strict
+            // reader (parse_line: JSON object with schema:1) — never
+            // extend a chain that read_strict would refuse to read.
+            let m = parse_line(t).map_err(|msg| LedgerError::Corrupt {
                 line: count,
-                msg: format!("invalid JSON: {}", e),
+                msg,
             })?;
-            if let Some(h) = v.get("hash").and_then(|v| v.as_str()) {
+            if let Some(h) = m.get("hash").and_then(|v| v.as_str()) {
                 prev = h.to_string();
             }
         }

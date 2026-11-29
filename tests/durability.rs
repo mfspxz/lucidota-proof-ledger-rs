@@ -229,6 +229,58 @@ fn strict_parse_rejects_invalid_schema_and_nonobjects() {
 }
 
 #[test]
+fn append_refuses_to_extend_schema_violating_tail() {
+    // Corrupt the TAIL line of a healthy log: still valid JSON, but no
+    // longer a schema:1 object. read_strict refuses such a file, so
+    // append — whose pre-scan re-reads the file to find the chain
+    // head — must also refuse, instead of extending a chain its own
+    // strict reader rejects (P1: writer/reader invariant symmetry),
+    // and the refusal must leave the file byte-identical.
+    //
+    // The work runs under LEDGER_LOCK but every assertion runs after
+    // the guard is dropped: a failing assertion must never poison the
+    // shared lock for the other tests in this binary.
+    let (corrupted, r1, unchanged1, r2, unchanged2) = {
+        let _guard = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Scenario 1: tail object with schema bumped to 2.
+        let path = fresh_ledger("append-prescan");
+        ledger::append(claim_rec("good-0", 0)).unwrap();
+        ledger::append(claim_rec("good-1", 1)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+        let tail = lines[1].replacen("\"schema\":1", "\"schema\":2", 1);
+        let corrupted = tail != lines[1];
+        lines[1] = tail;
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let before1 = std::fs::read(&path).unwrap();
+        let r1 = ledger::append(claim_rec("good-2", 2));
+        let unchanged1 = std::fs::read(&path).unwrap() == before1;
+        // Scenario 2: tail line is valid JSON but not an object.
+        let path = fresh_ledger("append-prescan-array");
+        ledger::append(claim_rec("good-0", 0)).unwrap();
+        let good = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{good}[1,2]\n")).unwrap();
+        let before2 = std::fs::read(&path).unwrap();
+        let r2 = ledger::append(claim_rec("good-1", 1));
+        let unchanged2 = std::fs::read(&path).unwrap() == before2;
+        (corrupted, r1, unchanged1, r2, unchanged2)
+    };
+    assert!(corrupted, "tail line carries schema:1 to corrupt");
+    let err = r1.expect_err("append must refuse a schema-violating tail");
+    assert!(
+        matches!(err, ledger::LedgerError::Corrupt { line: 2, .. }),
+        "expected Corrupt at line 2, got: {err:?}"
+    );
+    assert!(unchanged1, "refused append must not modify the file");
+    let err = r2.expect_err("append must refuse a non-object tail");
+    assert!(
+        matches!(err, ledger::LedgerError::Corrupt { line: 2, .. }),
+        "expected Corrupt at line 2, got: {err:?}"
+    );
+    assert!(unchanged2, "refused append must not modify the file");
+}
+
+#[test]
 fn duplicate_claim_identity_fails_fold() {
     let _guard = LEDGER_LOCK.lock().unwrap();
     fresh_ledger("dupclaim");
