@@ -231,7 +231,7 @@ fn strict_parse_rejects_invalid_schema_and_nonobjects() {
 #[test]
 fn append_refuses_to_extend_schema_violating_tail() {
     // Corrupt the TAIL line of a healthy log: still valid JSON, but no
-    // longer a schema:1 object. read_strict refuses such a file, so
+    // longer a supported-schema object. read_strict refuses such a file, so
     // append — whose pre-scan re-reads the file to find the chain
     // head — must also refuse, instead of extending a chain its own
     // strict reader rejects (P1: writer/reader invariant symmetry),
@@ -242,13 +242,16 @@ fn append_refuses_to_extend_schema_violating_tail() {
     // shared lock for the other tests in this binary.
     let (corrupted, r1, unchanged1, r2, unchanged2) = {
         let _guard = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Scenario 1: tail object with schema bumped to 2.
+        // Scenario 1: tail object with schema bumped to 99. (Was 2
+        // until H-06 made 2 the current supported version; the
+        // invariant under test is unchanged — append refuses to extend
+        // whatever read_strict refuses.)
         let path = fresh_ledger("append-prescan");
         ledger::append(claim_rec("good-0", 0)).unwrap();
         ledger::append(claim_rec("good-1", 1)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
-        let tail = lines[1].replacen("\"schema\":1", "\"schema\":2", 1);
+        let tail = lines[1].replacen("\"schema\":2", "\"schema\":99", 1);
         let corrupted = tail != lines[1];
         lines[1] = tail;
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
@@ -265,7 +268,7 @@ fn append_refuses_to_extend_schema_violating_tail() {
         let unchanged2 = std::fs::read(&path).unwrap() == before2;
         (corrupted, r1, unchanged1, r2, unchanged2)
     };
-    assert!(corrupted, "tail line carries schema:1 to corrupt");
+    assert!(corrupted, "tail line carries schema:2 to corrupt");
     let err = r1.expect_err("append must refuse a schema-violating tail");
     assert!(
         matches!(err, ledger::LedgerError::Corrupt { line: 2, .. }),
@@ -278,6 +281,50 @@ fn append_refuses_to_extend_schema_violating_tail() {
         "expected Corrupt at line 2, got: {err:?}"
     );
     assert!(unchanged2, "refused append must not modify the file");
+}
+
+#[test]
+fn mixed_schema_versions_verify_in_one_chain() {
+    // H-06: v2 is the current stamp, v1 records remain readable and
+    // verifiable, and one chain may mix them — each record's hash is
+    // recomputed over its own bytes, the schema value included, so an
+    // old record verifies under its own version, not by exemption.
+    let _guard = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = fresh_ledger("mixed-schema");
+    // Hand-build a v1 chain of two records, exactly as a pre-H-06
+    // writer would have stored them.
+    let mut prev = ledger::GENESIS.to_string();
+    let mut lines = String::new();
+    for n in 0..2 {
+        let mut m = claim_rec(&format!("legacy-{n}"), n);
+        m.insert("schema".into(), json!(1));
+        m.insert("prev_hash".into(), json!(prev));
+        m.insert("recorded_at".into(), json!("2026-12-01T00:00:00Z"));
+        m.insert("actor".into(), json!("lucidota"));
+        let h = pl::canon::hash_record(&Value::Object(m.clone())).unwrap();
+        m.insert("hash".into(), json!(h.clone()));
+        lines.push_str(&pl::canon::canonical(&Value::Object(m)).unwrap());
+        lines.push('\n');
+        prev = h;
+    }
+    std::fs::write(&path, lines).unwrap();
+    let entries = ledger::read_strict().expect("v1 chain still reads");
+    assert_eq!(ledger::verify_chain(&entries).unwrap(), 2);
+    // A new append stamps the current version and extends the chain.
+    ledger::append(claim_rec("current-0", 0)).unwrap();
+    let entries = ledger::read_strict().expect("mixed chain reads");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].get("schema").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(
+        entries[2].get("schema").and_then(|v| v.as_i64()),
+        Some(ledger::SCHEMA)
+    );
+    assert_eq!(ledger::verify_chain(&entries).unwrap(), 3);
+    // Mutating a v1 record's field still breaks its hash under the
+    // current verifier.
+    let mut tampered = entries.clone();
+    tampered[0].insert("text".into(), json!("forged"));
+    assert!(ledger::verify_chain(&tampered).is_err());
 }
 
 #[test]

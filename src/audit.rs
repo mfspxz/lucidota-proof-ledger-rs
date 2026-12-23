@@ -8,6 +8,7 @@
 //! --reprobe:   everything + re-execute verification probes and bind
 //!              stdout_digest to an actual probe run
 //! --full:      integrity + semantics + evidence + freshness
+use crate::checkpoint;
 use crate::ledger;
 use crate::model;
 use crate::time;
@@ -50,6 +51,58 @@ pub fn integrity(entries: &[Map<String, Value>], rep: &mut Report) {
     // chain (I1, I2); read_strict already enforced I3 (parse) + schema
     if let Err(e) = ledger::verify_chain(entries) {
         rep.fail(format!("integrity: {}", e));
+    }
+    // Authenticated checkpoints (Sun Eater P4): when a checkpoint key
+    // is configured ($PL_CKPT_KEY), every checkpoint in the chain must
+    // authenticate — the unkeyed chain alone cannot detect a rewrite
+    // (RT-SWEEP-001). Unconfigured: not engaged (status quo).
+    if checkpoint::key_path().is_some() {
+        match checkpoint::read_key() {
+            Ok(key) => {
+                if let Err(e) = checkpoint::verify_checkpoints(entries, &key) {
+                    rep.fail(format!("integrity: {}", e));
+                }
+            }
+            Err(e) => rep.fail(format!("integrity: {}", e)),
+        }
+    }
+    // Ed25519 checkpoints (v2): authenticated from public material
+    // alone ($PL_CHECKPOINT_PUBKEY — hex or a path to a file holding
+    // it), so an independent verifier who does not trust the ledger
+    // writer can authenticate them in a fresh process. A signed
+    // checkpoint that cannot be authenticated — no key provided, or
+    // an invalid signature — fails the audit, naming the checkpoint.
+    // Unsigned checkpoints are reported as UNSIGNED warnings: never
+    // a failure of the whole chain, never counted as authenticated
+    // (back-compat with pre-phase-8 ledgers).
+    if checkpoint::ed_pubkey_configured() {
+        match checkpoint::read_ed_pubkey() {
+            Ok(vk) => match checkpoint::verify_checkpoints_v2(entries, Some(&vk)) {
+                Ok(arep) => {
+                    for ln in &arep.unsigned {
+                        rep.warn(format!(
+                            "integrity: checkpoint line {} UNSIGNED — not authenticated",
+                            ln
+                        ));
+                    }
+                }
+                Err(e) => rep.fail(format!("integrity: {}", e)),
+            },
+            Err(e) => rep.fail(format!("integrity: {}", e)),
+        }
+    } else if checkpoint::has_ed25519_checkpoints(entries) {
+        rep.fail(
+            "integrity: Ed25519-signed checkpoint present but PL_CHECKPOINT_PUBKEY \
+             is not set — checkpoint cannot be authenticated"
+                .into(),
+        );
+    } else {
+        for ln in checkpoint::unsigned_checkpoint_lines(entries) {
+            rep.warn(format!(
+                "integrity: checkpoint line {} UNSIGNED — not authenticated",
+                ln
+            ));
+        }
     }
     for (i, e) in entries.iter().enumerate() {
         let ln = i + 1;

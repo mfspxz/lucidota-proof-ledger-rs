@@ -126,4 +126,22 @@ mod tests {
         let v = json!({"b":2,"a":1});
         assert_eq!(hash_record(&v).unwrap(), hash_record(&v).unwrap());
     }
+    #[test]
+    fn parse_reserialize_cycle_stable() {
+        // MSX-094 regression: canonical bytes are a fixed point
+        // across a parse + re-serialize cycle, and a raw-text input
+        // with shuffled keys and insignificant whitespace lands on
+        // the same bytes. (Floats never reach this path — they are
+        // rejected by canonical_value; see floats_rejected.)
+        let v = json!({"z":[1,{"b":true,"a":"x"}],"a":{"n":-42,"s":"héllo"},"m":9223372036854775807i64});
+        let c1 = canonical(&v).unwrap();
+        let reparsed: Value = serde_json::from_str(&c1).unwrap();
+        let c2 = canonical(&reparsed).unwrap();
+        assert_eq!(c1, c2);
+        let raw: Value = serde_json::from_str(
+            "{ \"m\": 9223372036854775807, \"a\": {\"s\":\"héllo\",\"n\":-42}, \"z\": [1, {\"a\":\"x\",\"b\":true}] }",
+        )
+        .unwrap();
+        assert_eq!(canonical(&raw).unwrap(), c1);
+    }
 }

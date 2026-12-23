@@ -633,6 +633,68 @@ fn cmd_checkpoint() -> ExitCode {
         .and_then(|e| e.get("hash"))
         .and_then(|v| v.as_str())
         .unwrap_or("GENESIS");
+    // Phase 8 v2 (Sun Eater P4): when a host checkpoint key is
+    // configured as hex in the environment ($PL_CHECKPOINT_KEY_HEX),
+    // the checkpoint is Ed25519-signed over its identity (root,
+    // records, prev checkpoint hash) and is verifiable from public
+    // material alone. Takes precedence over the HS256 slot below.
+    // A configured but malformed key fails closed — never fall back.
+    if pl::checkpoint::ed_key_configured() {
+        let sk = match pl::checkpoint::read_ed_key() {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{}", e);
+                return ExitCode::from(2);
+            }
+        };
+        let kid = pl::checkpoint::ed_key_id(&sk.verifying_key());
+        let m = pl::checkpoint::build_signed_record_v2(&sk, &entries);
+        let records = entries.len();
+        return match ledger::append(m) {
+            Ok(()) => {
+                println!(
+                    "checkpoint root={} records={} (signed Ed25519 key_id={})",
+                    &root[..16.min(root.len())],
+                    records,
+                    kid
+                );
+                ExitCode::from(0)
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                ExitCode::from(3)
+            }
+        };
+    }
+    // Phase 8 (Sun Eater P4): when a checkpoint key is configured
+    // ($PL_CKPT_KEY), the checkpoint is MAC-signed over its identity
+    // (root, records, prev checkpoint sig). A configured but
+    // unreadable key fails closed — never fall back to unsigned.
+    if pl::checkpoint::key_path().is_some() {
+        let key = match pl::checkpoint::read_key() {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{}", e);
+                return ExitCode::from(2);
+            }
+        };
+        let m = pl::checkpoint::build_signed_record(&key, &entries);
+        let records = entries.len();
+        return match ledger::append(m) {
+            Ok(()) => {
+                println!(
+                    "checkpoint root={} records={} (signed HS256)",
+                    &root[..16.min(root.len())],
+                    records
+                );
+                ExitCode::from(0)
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                ExitCode::from(3)
+            }
+        };
+    }
     let mut m = Map::new();
     m.insert("kind".into(), json!("checkpoint"));
     m.insert("root".into(), json!(root));
@@ -640,7 +702,7 @@ fn cmd_checkpoint() -> ExitCode {
     m.insert("signed".into(), json!(false));
     m.insert(
         "note".into(),
-        json!("unsigned checkpoint; signed checkpoints pending phase 8"),
+        json!("unsigned checkpoint; set PL_CHECKPOINT_KEY_HEX (Ed25519) or PL_CKPT_KEY (HS256) for a signed checkpoint"),
     );
     match ledger::append(m) {
         Ok(()) => {

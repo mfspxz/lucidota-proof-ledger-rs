@@ -33,7 +33,7 @@ ulid = { version = "3.0.0", default-features = false }
 # rand 0.10's entropy source (getrandom) has no wasm32-unknown-unknown
 # backend without the js feature, so it stays out of the WASM core too.
 rand = "0.10"
-ureq = { version = "2", default-features = false, features = ["native-tls"] }
+ureq = { version = "2", default-features = false, features = ["tls"] } # "tls" = rustls + webpki-roots in ureq 2.12 (D9 swap, 2026-11-24)
 fs2 = "0.4.3"
 # organelle migration (Tier A): the native Organelle trait surface lives in
 # the host-only module; the WASM governor core must not link organelle-host.

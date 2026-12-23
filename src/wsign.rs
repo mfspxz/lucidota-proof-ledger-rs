@@ -42,9 +42,16 @@ pub fn key_path() -> PathBuf {
         .unwrap_or_else(|_| home().join("workspace/keys/WSIG_KEY"))
 }
 
-/// Published verifying key (hex). Anyone may read this.
+/// Published verifying key (hex). Anyone may read this. `$WSIG_PUBKEY`
+/// overrides the default (F-6 follow-up, 2026-11-24: keygen with an
+/// overridden `$WSIG_KEY` previously wrote the scratch pubkey over the
+/// real WSIG_PUBKEY unconditionally — the override makes keygen safe to
+/// run against scratch keys; mirrors the `$WSIG_KEY` / `$WSIG_MANIFEST`
+/// pattern).
 pub fn pubkey_path() -> PathBuf {
-    home().join("workspace/proof-ledger/WSIG_PUBKEY")
+    std::env::var("WSIG_PUBKEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join("workspace/proof-ledger/WSIG_PUBKEY"))
 }
 
 /// Manifest path. `$WSIG_MANIFEST` overrides the default (tests point it

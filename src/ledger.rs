@@ -6,8 +6,28 @@ use serde_json::{Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
-pub const SCHEMA: i64 = 1;
+/// The schema version `append` stamps on new records (H-06).
+///
+/// v1 is the original record format. v2 changes no byte discipline —
+/// the canonical hash still covers every field of the record, the
+/// `schema` value included — it marks the generation in which the
+/// composed path's receipt fields (`arguments_hash`, `approver_did`,
+/// `policy_version`, `issued_at`, `completed_at`) are first-class,
+/// hash-bound record fields. Verification never branches on the
+/// version: each record's hash is recomputed over its own bytes, so a
+/// chain may mix v1 and v2 records and every record verifies under its
+/// own version. Readers accept exactly the versions in
+/// [`schema_supported`] and refuse everything else.
+pub const SCHEMA: i64 = 2;
+/// The original record format; still read and verified, never stamped.
+pub const SCHEMA_LEGACY: i64 = 1;
 pub const GENESIS: &str = "GENESIS";
+
+/// The schema versions a stored record may carry. Anything else is
+/// corruption or a future format this build must not pretend to read.
+pub fn schema_supported(v: Option<i64>) -> bool {
+    matches!(v, Some(SCHEMA_LEGACY) | Some(SCHEMA))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
@@ -23,7 +43,8 @@ pub fn ledger_path() -> String {
     std::env::var("PL_LEDGER").unwrap_or("/home/hatch/workspace/proof-ledger/ledger.jsonl".into())
 }
 
-/// Strict read: every line must parse as a JSON object with schema:1.
+/// Strict read: every line must parse as a JSON object with a
+/// supported schema version (see [`schema_supported`]).
 /// Invalid line -> hard failure (I3: no silent corruption).
 /// A non-empty file whose final line is not newline-terminated is reported
 /// as TRUNCATED, not silently accepted.
@@ -66,14 +87,14 @@ pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
                 msg: "top-level must be an object".into(),
             })?
             .clone();
-        match m.get("schema").and_then(|v| v.as_i64()) {
-            Some(1) => {}
-            other => {
-                return Err(LedgerError::Corrupt {
-                    line: ln,
-                    msg: format!("unsupported schema: {:?}", other),
-                });
-            }
+        if !schema_supported(m.get("schema").and_then(|v| v.as_i64())) {
+            return Err(LedgerError::Corrupt {
+                line: ln,
+                msg: format!(
+                    "unsupported schema: {:?}",
+                    m.get("schema").and_then(|v| v.as_i64())
+                ),
+            });
         }
         out.push(m);
     }
@@ -134,8 +155,9 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
             }
             count += 1;
             // The pre-scan enforces the SAME invariant as the strict
-            // reader (parse_line: JSON object with schema:1) — never
-            // extend a chain that read_strict would refuse to read.
+            // reader (parse_line: JSON object with a supported schema)
+            // — never extend a chain that read_strict would refuse to
+            // read.
             let m = parse_line(t).map_err(|msg| LedgerError::Corrupt {
                 line: count,
                 msg,
@@ -211,7 +233,7 @@ fn parse_line(line: &str) -> Result<Map<String, Value>, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| format!("invalid JSON: {}", e))?;
     let m = v.as_object().ok_or("top-level must be an object")?.clone();
     match m.get("schema").and_then(|v| v.as_i64()) {
-        Some(1) => Ok(m),
+        v if schema_supported(v) => Ok(m),
         other => Err(format!("unsupported schema: {:?}", other)),
     }
 }

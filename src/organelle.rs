@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::{audit, bundle, envelope, ledger, model, probe, projection, time};
+use crate::{audit, bundle, checkpoint, envelope, ledger, model, probe, projection, time};
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
     let mut m = serde_json::Map::new();
@@ -570,6 +570,29 @@ fn op_checkpoint() -> Result<Value, OrganelleError> {
         .and_then(|e| e.get("hash"))
         .and_then(|v| v.as_str())
         .unwrap_or("GENESIS");
+    // Phase 8 v2 (Sun Eater P4): Ed25519 host checkpoint key
+    // ($PL_CHECKPOINT_KEY_HEX) takes precedence when configured —
+    // publicly verifiable checkpoints. A configured but malformed
+    // key fails closed.
+    if checkpoint::ed_key_configured() {
+        let sk = checkpoint::read_ed_key().map_err(OrganelleError::failed)?;
+        let kid = checkpoint::ed_key_id(&sk.verifying_key());
+        let records = entries.len();
+        let m = checkpoint::build_signed_record_v2(&sk, &entries);
+        ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+        return Ok(json!({"root": root, "signed": true, "records": records,
+                         "sig_alg": "ed25519", "signer_key_id": kid}));
+    }
+    // Phase 8 (Sun Eater P4): sign when a checkpoint key is
+    // configured ($PL_CKPT_KEY); a configured but unreadable key
+    // fails closed. Unconfigured keeps the legacy unsigned shape.
+    if checkpoint::key_path().is_some() {
+        let key = checkpoint::read_key().map_err(OrganelleError::failed)?;
+        let records = entries.len();
+        let m = checkpoint::build_signed_record(&key, &entries);
+        ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+        return Ok(json!({"root": root, "signed": true, "records": records}));
+    }
     let mut m = Map::new();
     m.insert("kind".into(), json!("checkpoint"));
     m.insert("root".into(), json!(root));
@@ -577,7 +600,7 @@ fn op_checkpoint() -> Result<Value, OrganelleError> {
     m.insert("signed".into(), json!(false));
     m.insert(
         "note".into(),
-        json!("unsigned checkpoint; signed checkpoints pending phase 8"),
+        json!("unsigned checkpoint; set PL_CHECKPOINT_KEY_HEX (Ed25519) or PL_CKPT_KEY (HS256) for a signed checkpoint"),
     );
     ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
     Ok(json!({"root": root, "signed": false}))

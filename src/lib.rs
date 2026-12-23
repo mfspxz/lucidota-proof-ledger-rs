@@ -2,6 +2,7 @@
 pub mod audit;
 pub mod bundle;
 pub mod canon;
+pub mod checkpoint;
 pub mod envelope;
 pub mod ledger;
 pub mod model;

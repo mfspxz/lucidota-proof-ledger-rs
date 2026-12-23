@@ -122,14 +122,12 @@ pub fn verify_bundle(v: &Value) -> Result<BundleVerdict, String> {
         let o = r
             .as_object()
             .ok_or_else(|| format!("bundle: record {} not an object", i))?;
-        match o.get("schema").and_then(|v| v.as_i64()) {
-            Some(1) => {}
-            other => {
-                return Err(format!(
-                    "bundle: record {} unsupported schema {:?}",
-                    i, other
-                ));
-            }
+        if !ledger::schema_supported(o.get("schema").and_then(|v| v.as_i64())) {
+            return Err(format!(
+                "bundle: record {} unsupported schema {:?}",
+                i,
+                o.get("schema").and_then(|v| v.as_i64())
+            ));
         }
         entries.push(o.clone());
     }

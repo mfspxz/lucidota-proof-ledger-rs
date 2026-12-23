@@ -373,23 +373,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
             body_contains,
         } => {
             let t0 = Instant::now();
-            // native-tls must be explicitly wired via AgentBuilder (ureq 2.x:
-            // the feature alone never becomes the default backend).
-            let tls = match ureq::native_tls::TlsConnector::new() {
-                Ok(c) => c,
-                Err(e) => {
-                    return ProbeOutcome {
-                        result: "error",
-                        exit_code: -1,
-                        stdout_digest: sha(""),
-                        stderr_digest: sha(&e.to_string()),
-                        duration_ms: t0.elapsed().as_millis() as u64,
-                    };
-                }
-            };
-            let mut builder = ureq::builder()
-                .tls_connector(std::sync::Arc::new(tls))
-                .timeout(TIMEOUT);
+            // TLS backend is rustls (ureq "tls" feature = rustls + webpki-roots),
+            // which ureq 2.x uses as the default backend with no explicit
+            // connector wiring. (Was native-tls until the D9 swap, 2026-11-24.)
+            let mut builder = ureq::builder().timeout(TIMEOUT);
             if let Some(px) = proxy_for(url) {
                 builder = builder.proxy(px);
             }
