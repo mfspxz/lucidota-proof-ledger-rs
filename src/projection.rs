@@ -403,6 +403,7 @@ pub fn derive_ops(
     let kind = str_field(rec, "kind").unwrap_or("");
     if kind == "claim" {
         let cid = str_field(rec, "id")
+            .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| Error::schema(format!("record {}: claim missing id", idx)))?;
         let base = format!("/claims/{}", escape_pointer(cid));
         match resolve(doc, &base) {
@@ -455,7 +456,7 @@ pub fn derive_ops(
         return Ok(ops);
     }
     if kind == "assertion" || kind == "verification" {
-        let cid = match str_field(rec, "claim_id") {
+        let cid = match str_field(rec, "claim_id").filter(|s| !s.trim().is_empty()) {
             Some(c) => c,
             None => return Ok(ops),
         };
